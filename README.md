@@ -1,134 +1,108 @@
-<p align="center">
-  <img src="assets/saturnrecomp-logo.png" alt="SaturnRecomp" width="760">
-</p>
+# PrincessCrownRecomp (New Nintendo 3DS / New 2DS LL)
 
-# SaturnRecomp
+An experimental **Sega Saturn ahead-of-time (AOT) static recompilation port of *Princess Crown* for New Nintendo 3DS / New 3DS XL / New 2DS LL** (with a Windows PC AOT build included), built on top of **[SaturnRecomp](https://github.com/sonsegajp/SaturnRecomp)**.
 
-SaturnRecomp is an experimental, clean-room Sega Saturn runtime and static-recompilation research toolkit. It contains a Saturn disc/configuration CLI, an SH-2 execution core, and a Windows SDL2 runner that boots a user-supplied game through a user-supplied Saturn BIOS.
+> **Status — Experimental / Not Completely Tested**
+> This port is a work in progress and has **not** been tested through a full playthrough. In short hardware tests on a New Nintendo 2DS LL, performance reaches **nearly 100% speed**, though heavier scenes, untested late-game areas, bosses, and audio edge cases may still dip or show bugs.
 
-[![SaturnRecomp's native Windows launcher showing the game library with NiGHTS selected](docs/images/launcher-library.png)](docs/images/launcher-library.png)
+> **No Copyrighted Files Included**
+> This repository distributes **source code and documentation only**. It contains **no** Sega Saturn BIOS, disc image, extracted executable, generated AOT C code, savestate, audio track, or game assets. You must supply your own legally dumped Saturn BIOS and *Princess Crown* multi-track CUE/BIN disc image, and generate the AOT C shards locally from your own disc. See [docs/LEGAL.md](docs/LEGAL.md).
 
-*The native Windows launcher. [Setup and play guide](docs/LAUNCHER.md).*
+---
 
-The runtime supports both the SH-2 fast-path interpreter and ahead-of-time (AOT) static recompilation (`saturnrecomp emit`) to C shards for Windows PC and **New Nintendo 3DS / New 2DS LL** (`libctru` / `citro3d` / `ndsp`). Based on upstream [SaturnRecomp](https://github.com/sonsegajp/SaturnRecomp).
+## Credits & Upstream Attribution
 
-> **Experimental / Not Completely Tested:** Both the SH-2 AOT path and the New 3DS / New 2DS LL port are work-in-progress and have not been tested through a full playthrough. In short hardware tests on New 2DS LL, Princess Crown reaches nearly 100% speed, though heavier scenes and untested late-game areas may still dip or exhibit issues.
+- **Built on [SaturnRecomp](https://github.com/sonsegajp/SaturnRecomp)** — The core clean-room Sega Saturn runtime (SH-2 decoder/interpreter, VDP1/VDP2 renderers, MC68000, SCSP/DSP, CD-Block, SMPC, disc/ISO9660/TOML tooling, Windows SDL2/Vulkan runner, launcher, and test suite) originates from upstream **SaturnRecomp**. Huge credit to `sonsegajp` and its contributors for making this port possible.
+- **3DS Homebrew Toolchain** — Powered by [devkitPro](https://devkitpro.org/) (`devkitARM`, `libctru`, `citro3d`, `citro2d`, `3dstools`).
+- *Sega Saturn* is a trademark of SEGA. *Princess Crown* is a trademark of ATLUS / SEGA. Nintendo 3DS / 2DS are trademarks of Nintendo. This project is an independent fan/research effort and is not affiliated with or endorsed by any trademark holder.
 
-- **Princess Crown PC AOT guide:** [docs/PRINCESS_CROWN.md](docs/PRINCESS_CROWN.md)
-- **New Nintendo 3DS / New 2DS LL port guide:** [docs/3DS_PORT.md](docs/3DS_PORT.md)
+---
 
-## No games or firmware are included
+## What This Port Adds (New 3DS / New 2DS LL — `v15`)
 
-This repository intentionally contains no BIOS ROM, game image, extracted executable, generated game code, save data, audio track, or gameplay screenshot. Launcher screenshots show an example personal library; games are not included. You must dump the BIOS and game disc from hardware/media you own and keep those files local. Do not open an issue asking where to download copyrighted files.
+- **SH-2 AOT Static Recompiler (`saturnrecomp emit`)** — Recompiles all **38 *Princess Crown* SH-2 modules** (`/0.BIN` main executable at `-O2` + all 37 enemy/boss Low-WRAM overlays at `-Os`) into C shards with connected-component local scalar register caching (`SATURN_AOT_FAST_BLOCKS=1`), 8-bit/16-bit Hitachi SHC jump-table discovery, and MMIO store continuations.
+- **4-Core Preemptive Dynamic Pipeline (`4CORE`)** — Targets New 3DS / New 2DS LL's 804 MHz ARM11 MPCore + 2 MB L2 cache:
+  - **Core 2:** Dedicated SH-2 / M68K / SCSP / CD-Block emulation (`saturn_run_field`).
+  - **Core 3 (Preemptive Dual-Role):** Wakes at V-Blank to steal Frame N VDP2 scanlines alongside Cores 0+1, preempts in `< 0.15 ms` when Core 2 kicks Frame N+1 async VDP1 (releasing VDP2 state first so Core 0 never stalls on VDP1), executes VDP1 erase + rasterization from a 4 KB dirty-page snapshot in `snap->vdp1_vram` (zero extra RAM), and resumes stealing leftover VDP2 rows once VDP1 finishes.
+  - **Core 0 + Core 1:** Lock-free work-stealing native RGB565 VDP2 rendering directly into double-buffered PICA200 VRAM textures (`citro3d`/`citro2d`).
+- **Zero-Copy VDP1 Triple-Buffering & VDP2 Optimizations** — Immutable display-bank handoff with O(1) erase detach, per-bank CRAM hashing for the multi-frame RGB565 background cache (sprite-only palette animations don't invalidate static backgrounds), fused zero-copy single-pass BG+sprite compositor, per-frame color-offset LUTs, and line-scroll tile-row caching.
+- **Sound & Timing** — L1-resident ARM11 M68K fast-path loop inside `m68k_run` (`~3 KB`) with shrunk L1-resident `step()` (`< 16 KB`), 32-pair batched SCSP mixer with NDSP audio output (`dspfirm.cdc`), zero-division CD-DA ring streaming, O(1) Slave SH-2 `FTCSR` wait folding, and phase-locked 59.826 Hz pacing matching the Saturn NTSC field clock and 3DS top LCD.
+- **Portable Fast-Boot Snapshots** — Architecture-independent post-BIOS snapshot export (`fastboot_3ds.bin`) to skip the Saturn BIOS IPL sequence on 3DS in `< 0.5 s` (hold `L + R` at launch to watch the full BIOS boot).
 
-SaturnRecomp is not affiliated with or endorsed by Sega. Sega Saturn and game names are trademarks of their respective owners.
+---
 
-## What works today
+## Quick Start (New 3DS / New 2DS LL)
 
-- Authentic BIOS reset and IPL/CD boot path, including the boot animation and automatic game boot.
-- Dual SH-2 scheduling, cache behavior, interrupts, FRT, SCU DMA, and SCU DSP execution.
-- VDP1 command-list rasterization with clipping, mesh, color calculation, and double buffering.
-- VDP2 cell/bitmap backgrounds, rotation parameters, windows, special priority, color calculation, and VDP1/VDP2 composition.
-- MC68000 sound CPU, SCSP slots/DSP, CD-DA streaming, SMPC input, and persistent console settings.
-- CUE/BIN and ISO disc access, ISO9660 inspection/extraction, IP.BIN parsing, and per-game TOML declarations.
-- SDL2 window, keyboard/controller input, audio pacing, frame stepping, and diagnostic views.
+Full step-by-step instructions (including the declarative 38-module `game.toml` template) are in [docs/PRINCESS_CROWN.md](docs/PRINCESS_CROWN.md) and [docs/3DS_PORT.md](docs/3DS_PORT.md).
 
-This remains experimental. Compatibility is title-dependent, performance is below mature emulators such as Ymir, and SCSP DSP/audio behavior is not yet bit-perfect. See [Compatibility and limitations](docs/COMPATIBILITY.md).
+### Prerequisites
+- **Host PC:** 64-bit Windows, PowerShell 5.1+, MSYS2 MinGW-w64 GCC, SDL2, and Vulkan headers (for building `saturnrecomp.exe` and optional PC runner).
+- **3DS Toolchain:** [devkitPro](https://github.com/devkitPro/installer/releases) with **3DS Development** (`devkitARM`, `libctru`, `citro3d`, `citro2d`, `3dstools`).
+- **Hardware:** New Nintendo 3DS / New 3DS XL / New 2DS LL with CFW (e.g., Luma3DS), Homebrew Launcher, and `sdmc:/3ds/dspfirm.cdc` dumped for audio. *(Old 3DS/2DS hardware is not targeted.)*
+- **Your own legal dumps:** A 512 KiB Japanese Saturn BIOS dump (`bios/`) and your multi-track *Princess Crown* CUE/BIN dump (`discs/princess_crown/`).
 
-## Desktop launcher
-
-The native Windows launcher uses Qt Widgets through PySide6. Browse a cover-art
-library, search and sort games, manage imports, and launch games from one window.
-It does not require a browser or WebView2.
-
-<details>
-<summary>More launcher screenshots: compact layout and controls</summary>
-
-**Compact library at 900 × 650**
-
-![Compact native launcher with the selected-game area and a complete row of game covers](docs/images/launcher-compact.png)
-
-**Keyboard and controller reference**
-
-<img src="docs/images/launcher-controls.png" alt="Native console settings showing keyboard, controller, and during-play shortcuts" width="620">
-
-</details>
-
-Start with the [launcher setup and play guide](docs/LAUNCHER.md), including
-Windows build dependencies, NiGHTS setup, keyboard/controller controls, and
-updating an existing library.
-
-After installing the dependencies listed in that guide, run from PowerShell:
+### Build & Deploy
 
 ```powershell
-python -m pip install -r launcher/requirements.txt
-powershell -NoProfile -ExecutionPolicy Bypass -File tools/build_launcher.ps1
-.\dist\SaturnRecomp\SaturnRecomp.exe
-```
-
-Choose **Console settings > Choose BIOS**, then **Add game**. For NiGHTS
-and other mixed-mode discs, select the **CUE** with all its track files
-available. When import finishes, select its cover and click **Play game** in
-the selected-game area. Double-click a cover to open **Game details**.
-Use **Enter** for Start, **Z** for Saturn A, and the arrow keys to move.
-
-Imports prepare assets, an XML manifest and a game executable automatically.
-Keep the original disc files available. The launcher uses the shared runtime;
-import completion does not certify compatibility or full static recompilation.
-
-## Command-line setup (optional)
-
-Requirements: 64-bit Windows, PowerShell 5.1 or newer, MSYS2 MinGW-w64 GCC, and the MSYS2 SDL2 development package.
-
-```powershell
-# In an MSYS2 MINGW64 shell:
-pacman -S --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-SDL2
-
-# In PowerShell, from the repository root:
+# 1. Build the host CLI & run tests
 .\build.ps1
-Copy-Item games\_template games\mygame -Recurse
+.\tests\run_all.ps1
+
+# 2. Create your local ignored games\princess_crown\game.toml
+#    (copy the declarative 38-module template from docs/PRINCESS_CROWN.md)
+.\recompiler\saturnrecomp.exe modules .\games\princess_crown\game.toml
+
+# 3. Emit 3DS fast-block AOT C shards locally from your own disc
+$env:SATURN_AOT_FAST_BLOCKS = '1'
+.\recompiler\saturnrecomp.exe emit .\games\princess_crown\game.toml .\games\princess_crown\gen_3ds
+Remove-Item Env:\SATURN_AOT_FAST_BLOCKS
+
+# 4. Cross-compile all 38 AOT modules into out/3ds/PrincessCrownRecomp.3dsx
+.\tools\build_3ds.ps1 -AotMode all -AotOpt -O2 -OverlayOpt -Os -AotJobs 6
+
+# 5. Deploy .3dsx + BIOS + disc + 3DS game.toml to your microSD (e.g. E:)
+.\tools\deploy_3ds_sd.ps1 -SdDrive E:
+
+# Or push rebuilt .3dsx updates over Wi-Fi via ftpd:
+.\tools\deploy_3ds_ftp.ps1 -HostIp <3DS_IP> -Port 5000
 ```
 
-Place your own dumps outside version control, edit `games\mygame\game.toml`, validate it, then launch:
+Launch **Homebrew Launcher → PrincessCrownRecomp** on your New 3DS / New 2DS LL. See [docs/3DS_PORT.md](docs/3DS_PORT.md) to optionally export `fastboot_3ds.bin` to skip the BIOS animation on boot.
+
+---
+
+## Controls & Live Hotkeys (New 3DS / New 2DS LL)
+
+| 3DS / 2DS LL | Saturn | Princess Crown Action |
+| --- | --- | --- |
+| D-Pad / Circle Pad | D-Pad | Move |
+| `B` | `C` | Attack / Confirm |
+| `A` | `B` | Guard / Cancel |
+| `Y` | `A` | Item Wheel |
+| `X` | `Y` | Special / Y |
+| `L` / `R` | `L` / `R` | Map / Bags / Transform |
+| `ZL` / `ZR` | `X` / `Z` | X / Z |
+| `START` | `Start` | Pause / Menu |
+
+**Hold `SELECT` + button** for live runtime toggles:
+- **`Up`:** Frame Skip (`0` / `1` / `2`) &nbsp;|&nbsp; **`Down`:** Sound Mode (`22k` / `OFF` / `DSP` / `44k`)
+- **`Left`:** Aspect (`4:3` / `Wide` / `Full 400×240`) &nbsp;|&nbsp; **`Right`:** Core Mode (`4CORE` / `C2` / `1C`)
+- **`A`:** Detailed Profiler (`M/S/V1/SND`) &nbsp;|&nbsp; **`B`:** SH-2 Slice (`128` / `256` / `512`)
+- **`X`:** Texture Filter (`Linear` / `Nearest`) &nbsp;|&nbsp; **`Y`:** Frame Pacing (`60Hz` / `VSync` / `Uncapped`)
+- **`R` / `L`:** Quick Save / Load State (`state0.sav`) &nbsp;|&nbsp; **`START`:** Save Backup RAM (`bup.bin`) & Exit
+
+---
+
+## Windows PC AOT Build (Optional)
+
+You can also emit and run the AOT-compiled Windows build locally using your same `games/princess_crown/game.toml`:
 
 ```powershell
-.\recompiler\saturnrecomp.exe inspect .\discs\mygame.cue
-.\recompiler\saturnrecomp.exe modules .\games\mygame\game.toml
-.\runner\saturnwin.exe .\games\mygame\game.toml
+.\tools\build_princess_crown.ps1
+.\play_princess_crown.bat
 ```
 
-The full, field-by-field setup procedure is in [Setting up a game](docs/GAME_SETUP.md).
-For a tested title-specific example, see [Sonic 3D Blast setup](docs/SONIC_3D_BLAST.md).
-
-## Repository map
-
-```text
-external/sh2-recomp-core/   SH-2 ISA definitions and table-driven decoder
-recompiler/                 Disc, ISO9660, IP.BIN, config, and inspection CLI
-launcher/                   Native Qt Widgets library and disc-import workflow
-runner/                     Saturn hardware runtime and SDL/headless frontends
-tests/                      CPU, scheduler, video, sound, and decoder checks
-tools/                      Generic inspection and release-audit utilities
-games/_template/            The only game directory shipped by this repository
-docs/                       Setup, architecture, compatibility, and legal policy
-assets/                     Project-authored SaturnRecomp logo
-```
-
-## Command-line tools
-
-```text
-saturnrecomp inspect <disc.cue|bin|iso>
-saturnrecomp extract <disc> </ISO/PATH> <outfile>
-saturnrecomp disasm  <rawfile> <base-address> [instruction-count]
-saturnrecomp modules <games/<name>/game.toml>
-
-saturnwin  <games/<name>/game.toml> [nobios]
-saturnboot <games/<name>/game.toml> [max-instructions] [nobios]
-```
-
-`nobios` selects incomplete HLE firmware stubs and is intended for diagnostics. Normal play should configure a valid BIOS dump so the real IPL establishes the machine and auto-boots the disc.
-
-## Build and test
+## Testing & Source-Only Release Audit
 
 ```powershell
 .\build.ps1
@@ -136,105 +110,25 @@ saturnboot <games/<name>/game.toml> [max-instructions] [nobios]
 .\tools\audit_release.ps1
 ```
 
-Set `SATURN_MINGW_BIN` if MinGW is not installed at `C:\msys64\mingw64\bin`. Decoder-oracle comparison additionally needs Python with `capstone` installed; the hardware/runtime tests do not.
-
-The renderer regressions include per-character VDP2 foreground priority, VDP1/user-versus-system clipping, and VDP1/VDP2 tie behavior. The scheduler suite also asserts that a frontend frame ends at V-Blank-IN, matching the frame boundary used by Ymir.
-
 ## Documentation
 
-- [Princess Crown setup (PC & 3DS AOT)](docs/PRINCESS_CROWN.md)
-- [New Nintendo 3DS / New 2DS LL port](docs/3DS_PORT.md)
-- [Playing games through the launcher](docs/LAUNCHER.md)
-- [Setting up a game](docs/GAME_SETUP.md)
-- [Sonic 3D Blast setup](docs/SONIC_3D_BLAST.md)
-- [Architecture](docs/ARCHITECTURE.md)
-- [Compatibility and limitations](docs/COMPATIBILITY.md)
-- [Testing and diagnostics](docs/TESTING.md)
-- [Firmware, game data, and release policy](docs/LEGAL.md)
-- [Saturn hardware notes](docs/HARDWARE.md)
+- [New 3DS / New 2DS LL Port Guide & Architecture](docs/3DS_PORT.md)
+- [Princess Crown Setup & 38-Module Declaration Template](docs/PRINCESS_CROWN.md)
+- [Firmware, Game Data, and Legal Policy](docs/LEGAL.md)
+- [Upstream SaturnRecomp Architecture](docs/ARCHITECTURE.md)
+- [Upstream General Game Setup](docs/GAME_SETUP.md)
+- [Upstream Testing & Diagnostics](docs/TESTING.md)
+- [Upstream Saturn Hardware Notes](docs/HARDWARE.md)
 
-## Shared runtime optimization builds
+## Repository Layout
 
-`build.ps1` builds both `runner/saturnwin.exe` and `runner/saturnboot.exe`
-from the same core objects. CPU wait-loop folding, CD polling, and SCSP/DSP
-optimizations apply to every game. Frame pacing and audio-device buffering apply
-to all games in the windowed frontend. Guest timing is preserved; this does not
-force games that render at 30 FPS to generate 60 distinct pictures.
-
-For a runtime-only build, run `tools/build_runtime.ps1`. Optional CPU/audio PGO
-profiles the SH-2 interpreter, 68000, SCSP mixer and sound DSP:
-
-```powershell
-./tools/build_runtime.ps1 -Profile generate
-./tools/benchmark_runtime.ps1 -Exe out/runtime-build/saturnwin.exe -Game games/nights/game.toml
-./tools/build_runtime.ps1 -Profile use
+```text
+recompiler/                 Disc/ISO9660/IP.BIN/TOML CLI + SH-2 AOT C emitter (sh2_aot_emit.c)
+runner/                     Saturn runtime, SH-2 AOT host, portable savestates, 3DS frontend (frontend_3ds.c), PC SDL2/Vulkan frontend
+tools/                      3DS cross-build (build_3ds.ps1), SD/FTP deploy, fastboot exporter, PC build & release audit
+docs/                       3DS port guide, Princess Crown setup template, legal policy, and upstream SaturnRecomp docs
+tests/                      SH-2, VDP1/VDP2, M68K, SCSP, savestate, controller, and scheduler test suite
+external/                   SH-2 ISA decoder table (sh2-recomp-core) and Nuklear UI header
+games/_template/            Template game declaration only (all local game dirs/dumps/gen are gitignored)
+launcher/                   Upstream SaturnRecomp desktop Qt launcher
 ```
-
-Keep the object and profile directories unchanged between generation and use.
-Train several representative gameplay paths before the use build. Regenerate
-profiles after CPU/audio source changes; missing profiles fail the build.
-PGO influences host code layout, not game-specific emulation behavior. The normal
-build requires no profile. To use collected profiles through `build.ps1`, set
-`SATURN_PGO_MODE=use`, `SATURN_PGO_DIR`, and `SATURN_RUNTIME_OBJECT_DIR` to the
-corresponding profile and object directories. Both frontends consume the same
-profiled core objects. Measurements on one game do not establish 60 FPS in all games.
-
-[Performance measurements](docs/PERFORMANCE.md) describe the tested scenes,
-shared timer optimization and validation. Use the
-[paired benchmark](docs/TESTING.md#paired-runtime-benchmarks) to compare two
-builds with identical settings and controller inputs on your machine.
-
-### FM/LFO and high refresh presentation
-
-FM feedback now uses the 64-word SCSP sound stack, including MDL/MDXSL/MDYSL,
-STWINH, signed displacement and CPU SOUS access. Pitch and amplitude LFOs use
-all four waveforms, all 32 rates, sensitivity levels, deterministic noise and
-LFORE reset. These features are shared by both runners and all titles.
-
-**F1** opens the shared native settings panel: display resolution/fullscreen,
-internal resolution, texture filtering, anti-aliasing, model-edge supersampling,
-volume/mute, and frame interpolation with a 60–240 Hz target. Settings persist
-across games. **F2** toggles interpolation at the selected rate during play,
-preserving game state and clearing stale history when re-enabled.
-
-For a diagnostic override of the saved presentation setting:
-
-```powershell
-$env:SATURN_PRESENT_HZ='120'
-./runner/saturnwin.exe out/sonicr-check/game.toml
-```
-
-Remove `SATURN_PRESENT_HZ` to use the saved setting, or set it to `0` to force
-native presentation. Interpolation leaves
-Saturn logic and audio clocks unchanged. A worker computes the next field while
-the frontend presents immutable graphics snapshots. The renderer matches stable
-primitive attributes and rejects ambiguous or changed-texture matches; HUD
-sprites stay at their original positions. Repeated source fields retain their
-geometry pair. Rotation-background mappings interpolate between two frozen
-sets of parameters and coefficient tables. Live updates for the next picture
-cannot move either endpoint halfway through the current pair. VDP1 texture,
-palette and Gouraud samples come from the displayed framebuffer's draw-time
-material snapshot. Generated pictures restore the canonical GPU buffers
-using GPU transfers, without host framebuffer readback or writes to guest RAM. Material buckets share reciprocal matching work while preserving the full
-identity and ambiguity checks. Generated pictures reuse the canonical VRAM
-upload instead of uploading the same snapshot at every presentation.
-
-The title reports logic FPS separately from interpolation Hz. A high refresh
-monitor is required to see all pictures. `SATURN_INTERP_CAPTURE` plus
-`SATURN_INTERP_CAPTURE_FRAME` saves the generated pictures for a chosen field;
-readback during that diagnostic capture can disturb pacing. Interpolation adds
-buffering latency and does not recover original 3D depth or subpixel transforms
-that the Saturn game already discarded. Loading stalls can still miss deadlines.
-
-For a local visual-issue capture, set `SATURN_GEOMETRY_CAPTURE` to a file prefix
-in an existing folder and `SATURN_GEOMETRY_START` to `18446744073709551615`
-before launching. Press **F3** when the issue is visible to save 12 consecutive
-graphics snapshots and draw lists. Capturing can briefly disturb pacing. These
-files contain local game data and should stay outside source control.
-
-The Vulkan presenter prefers mailbox mode where supported, avoiding tearing
-without queuing several old pictures. `SATURN_PRESENT_MODE=immediate` selects
-the previous presentation mode for diagnosis. Unsupported mailbox falls back
-to immediate, then FIFO. Presentation-completion semaphores are owned by each
-swapchain image, following [Khronos synchronization guidance](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html).
-These settings are shared by all games and both F2 states.
