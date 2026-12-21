@@ -22,6 +22,130 @@
 #include <string.h>
 #include <stdlib.h>
 
+/* Monotonic counter bumped whenever the VDP1 display framebuffer changes
+ * (swap, erase, reset, or direct bus write). Starts at 1 and never wraps to 0
+ * so a 0 epoch on a snapshot always forces a full copy. */
+uint32_t g_vdp1_disp_epoch = 1u;
+uint64_t g_vdp1_vram_dirty_4k[2] = { ~0ULL, ~0ULL };
+static inline void vdp1_bump_disp_epoch(void)
+{
+    if (++g_vdp1_disp_epoch == 0u) g_vdp1_disp_epoch = 1u;
+}
+
+#ifdef __3DS__
+uint8_t *g_vdp1_fb_3ds[2]     = { NULL, NULL };
+uint8_t *g_vdp1_fb_spare_3ds  = NULL;
+uint8_t *g_vdp1_fb_snap_3ds   = NULL;
+const saturn *g_vdp2_snap_ptr_3ds = NULL;
+
+volatile int g_vdp1_3ds_async_done = 0;
+int          g_vdp1_3ds_async_busy = 0;
+int          g_vdp1_3ds_async_en   = 0;
+
+static void           *g_vdp1_3ds_ctx       = NULL;
+static vdp1_3ds_cb_fn  g_vdp1_3ds_kick      = NULL;
+static vdp1_3ds_cb_fn  g_vdp1_3ds_wait      = NULL;
+static uint8_t        *g_vdp1_vram_snap_3ds = NULL;
+
+typedef struct {
+    int      do_erase;
+    int      do_draw;
+    uint8_t *erase_fb;
+    uint16_t ew_val;
+    uint32_t ew_x1, ew_y1, ew_x3, ew_y3;
+    uint8_t *draw_fb;
+    int32_t  local_x, local_y;
+    uint32_t draw_flags;
+    /* Results written by Core 3, committed by Core 2: */
+    uint32_t res_commands, res_pixels, res_copr;
+    uint8_t  res_cef, res_hit_end;
+    int32_t  res_local_x, res_local_y;
+} vdp1_3ds_job;
+
+static vdp1_3ds_job g_vdp1_job;
+
+void vdp1_3ds_init_triple(saturn *s, uint8_t *spare_256k, const saturn *snap_ptr)
+{
+    g_vdp1_fb_3ds[0]    = s->vdp1_fb[0];
+    g_vdp1_fb_3ds[1]    = s->vdp1_fb[1];
+    g_vdp1_fb_spare_3ds = spare_256k;
+    g_vdp1_fb_snap_3ds  = NULL;
+    g_vdp2_snap_ptr_3ds = snap_ptr;
+    if (spare_256k) memset(spare_256k, 0, VDP1_FB_SZ);
+}
+
+void vdp1_3ds_detach_for_erase(int bank)
+{
+    int b = bank & 1;
+    if (g_vdp1_fb_3ds[b] && g_vdp1_fb_3ds[b] == g_vdp1_fb_snap_3ds && g_vdp1_fb_spare_3ds) {
+        uint8_t *old = g_vdp1_fb_3ds[b];
+        g_vdp1_fb_3ds[b] = g_vdp1_fb_spare_3ds;
+        g_vdp1_fb_spare_3ds = old;
+    }
+}
+
+void vdp1_3ds_ensure_writable(int bank)
+{
+    int b = bank & 1;
+    if (g_vdp1_fb_3ds[b] && g_vdp1_fb_3ds[b] == g_vdp1_fb_snap_3ds && g_vdp1_fb_spare_3ds) {
+        uint8_t *old = g_vdp1_fb_3ds[b];
+        memcpy(g_vdp1_fb_spare_3ds, old, VDP1_FB_SZ);
+        g_vdp1_fb_3ds[b] = g_vdp1_fb_spare_3ds;
+        g_vdp1_fb_spare_3ds = old;
+    }
+}
+
+void vdp1_3ds_sync_to_struct(saturn *s)
+{
+    if (g_vdp1_3ds_async_busy) vdp1_3ds_async_wait(s);
+    if (!g_vdp1_fb_3ds[0] || !g_vdp1_fb_3ds[1]) return;
+    /* Copy live triple-buffered FBs back into s->vdp1_fb[0/1] for savestate save.
+     * Handle possible bank0/bank1 pointer swap via spare buffer. */
+    if (g_vdp1_fb_3ds[0] == s->vdp1_fb[1] && g_vdp1_fb_3ds[1] == s->vdp1_fb[0]) {
+        memcpy(g_vdp1_fb_spare_3ds, s->vdp1_fb[0], VDP1_FB_SZ);
+        memcpy(s->vdp1_fb[0], s->vdp1_fb[1], VDP1_FB_SZ);
+        memcpy(s->vdp1_fb[1], g_vdp1_fb_spare_3ds, VDP1_FB_SZ);
+        g_vdp1_fb_3ds[0] = s->vdp1_fb[0];
+        g_vdp1_fb_3ds[1] = s->vdp1_fb[1];
+    } else {
+        if (g_vdp1_fb_3ds[0] != s->vdp1_fb[0]) {
+            uint8_t *src0 = g_vdp1_fb_3ds[0];
+            if (g_vdp1_fb_3ds[1] == s->vdp1_fb[0]) {
+                memcpy(s->vdp1_fb[1], g_vdp1_fb_3ds[1], VDP1_FB_SZ);
+                g_vdp1_fb_3ds[1] = s->vdp1_fb[1];
+            }
+            memcpy(s->vdp1_fb[0], src0, VDP1_FB_SZ);
+            if (src0 != s->vdp1_fb[1]) g_vdp1_fb_spare_3ds = src0;
+            g_vdp1_fb_3ds[0] = s->vdp1_fb[0];
+        }
+        if (g_vdp1_fb_3ds[1] != s->vdp1_fb[1]) {
+            uint8_t *src1 = g_vdp1_fb_3ds[1];
+            memcpy(s->vdp1_fb[1], src1, VDP1_FB_SZ);
+            if (src1 != s->vdp1_fb[0]) g_vdp1_fb_spare_3ds = src1;
+            g_vdp1_fb_3ds[1] = s->vdp1_fb[1];
+        }
+    }
+    g_vdp1_fb_snap_3ds = NULL;
+}
+
+void vdp1_3ds_sync_from_struct(saturn *s)
+{
+    if (g_vdp1_3ds_async_busy) vdp1_3ds_async_wait(s);
+    if (!g_vdp1_fb_3ds[0] && !g_vdp1_fb_spare_3ds) return;
+    /* Find which of the 3 buffers is NOT s->vdp1_fb[0/1] to preserve spare_3ds. */
+    uint8_t *sp = g_vdp1_fb_spare_3ds;
+    if (sp == s->vdp1_fb[0] || sp == s->vdp1_fb[1]) {
+        if (g_vdp1_fb_3ds[0] != s->vdp1_fb[0] && g_vdp1_fb_3ds[0] != s->vdp1_fb[1]) sp = g_vdp1_fb_3ds[0];
+        else if (g_vdp1_fb_3ds[1] != s->vdp1_fb[0] && g_vdp1_fb_3ds[1] != s->vdp1_fb[1]) sp = g_vdp1_fb_3ds[1];
+    }
+    g_vdp1_fb_3ds[0]    = s->vdp1_fb[0];
+    g_vdp1_fb_3ds[1]    = s->vdp1_fb[1];
+    g_vdp1_fb_spare_3ds = sp;
+    g_vdp1_fb_snap_3ds  = NULL;
+    if (sp) memset(sp, 0, VDP1_FB_SZ);
+}
+#endif
+
 /* Command table field offsets. */
 #define CMDCTRL 0x00
 #define CMDLINK 0x02
@@ -43,9 +167,10 @@
 #define FB_H 256
 
 typedef struct {
-    saturn  *s;
-    uint8_t *fb;
-    uint8_t *meshfb;                  /* one flag per pixel, see saturn.h */
+    saturn        *s;
+    const uint8_t *vram;
+    uint8_t       *fb;
+    uint8_t       *meshfb;                  /* one flag per pixel, see saturn.h */
     int32_t  local_x, local_y;
     int32_t  sys_x1, sys_y1;          /* system clip, lower-right */
     int32_t  usr_x0, usr_y0, usr_x1, usr_y1;
@@ -96,6 +221,77 @@ void vdp1_gpu_bind(saturn *s, const saturn_vdp1_gpu_sink *sink)
     gpu_v1.sink = *sink;
 }
 
+int vdp1_is_active(const saturn *s)
+{
+    return (async_v1.active && async_v1.s == s) ? 1 : 0;
+}
+
+void vdp1_state_save(const saturn *s, vdp1_async_snap *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    if (!async_v1.active || async_v1.s != s) return;
+    out->active = 1;
+    out->addr = async_v1.addr;
+    out->ret_addr = async_v1.ret_addr;
+    out->guard = async_v1.guard;
+    out->wait = async_v1.wait;
+    out->local_x = async_v1.c.local_x;
+    out->local_y = async_v1.c.local_y;
+    out->sys_x1 = async_v1.c.sys_x1;
+    out->sys_y1 = async_v1.c.sys_y1;
+    out->usr_x0 = async_v1.c.usr_x0;
+    out->usr_y0 = async_v1.c.usr_y0;
+    out->usr_x1 = async_v1.c.usr_x1;
+    out->usr_y1 = async_v1.c.usr_y1;
+    out->commands = async_v1.c.commands;
+    out->pixels = async_v1.c.pixels;
+    memcpy(out->typecnt, async_v1.c.typecnt, sizeof(out->typecnt));
+    out->skipcnt = async_v1.c.skipcnt;
+    memcpy(out->typepix, async_v1.c.typepix, sizeof(out->typepix));
+    out->cur_addr = async_v1.c.cur_addr;
+    out->cur_ctrl = async_v1.c.cur_ctrl;
+    out->cur_pmod = async_v1.c.cur_pmod;
+    out->cur_colr = async_v1.c.cur_colr;
+    out->cur_srca = async_v1.c.cur_srca;
+    out->draw_flags = async_v1.c.draw_flags;
+}
+
+void vdp1_state_load(saturn *s, const vdp1_async_snap *in)
+{
+    memset(&async_v1, 0, sizeof(async_v1));
+    if (!s || !in || !in->active) return;
+    async_v1.s = s;
+    async_v1.active = 1;
+    async_v1.addr = in->addr;
+    async_v1.ret_addr = in->ret_addr;
+    async_v1.guard = in->guard;
+    async_v1.wait = in->wait;
+    async_v1.c.s = s;
+    async_v1.c.vram = s->vdp1_vram;
+    async_v1.c.fb = VDP1_FB_PTR(s, s->fb_draw & 1);
+    async_v1.c.meshfb = s->vdp1_meshfb[s->fb_draw & 1];
+    async_v1.c.local_x = in->local_x;
+    async_v1.c.local_y = in->local_y;
+    async_v1.c.sys_x1 = in->sys_x1;
+    async_v1.c.sys_y1 = in->sys_y1;
+    async_v1.c.usr_x0 = in->usr_x0;
+    async_v1.c.usr_y0 = in->usr_y0;
+    async_v1.c.usr_x1 = in->usr_x1;
+    async_v1.c.usr_y1 = in->usr_y1;
+    async_v1.c.commands = in->commands;
+    async_v1.c.pixels = in->pixels;
+    memcpy(async_v1.c.typecnt, in->typecnt, sizeof(async_v1.c.typecnt));
+    async_v1.c.skipcnt = in->skipcnt;
+    memcpy(async_v1.c.typepix, in->typepix, sizeof(async_v1.c.typepix));
+    async_v1.c.cur_addr = in->cur_addr;
+    async_v1.c.cur_ctrl = in->cur_ctrl;
+    async_v1.c.cur_pmod = in->cur_pmod;
+    async_v1.c.cur_colr = in->cur_colr;
+    async_v1.c.cur_srca = in->cur_srca;
+    async_v1.c.draw_flags = in->draw_flags;
+}
+
 int vdp1_gpu_is_bound(const saturn *s)
 {
     return gpu_v1.s == s && gpu_v1.sink.enqueue != NULL;
@@ -103,10 +299,15 @@ int vdp1_gpu_is_bound(const saturn *s)
 
 static int gpu_emit(vctx *c, const saturn_vk_vdp1_op *op)
 {
+#ifdef __3DS__
+    (void)c; (void)op;
+    return 0;
+#else
     /* Interpolation deliberately renders into private CPU buffers and must
      * never become a real hardware draw. */
-    if (c->s->vdp1_fb_override || !vdp1_gpu_is_bound(c->s)) return 0;
+    if (!c->s || c->s->vdp1_fb_override || !vdp1_gpu_is_bound(c->s)) return 0;
     return gpu_v1.sink.enqueue(gpu_v1.sink.userdata, op);
+#endif
 }
 
 void vdp1_gpu_fb_write(saturn *s, unsigned target, uint32_t byte_offset,
@@ -130,7 +331,11 @@ static void vctx_init(vctx *c, saturn *s)
 {
     memset(c, 0, sizeof(*c));
     c->s = s;
-    c->fb = s->vdp1_fb_override ? s->vdp1_fb_override : s->vdp1_fb[s->fb_draw];
+    c->vram = s->vdp1_vram;
+#ifdef __3DS__
+    if (!s->vdp1_fb_override) vdp1_3ds_ensure_writable(s->fb_draw & 1);
+#endif
+    c->fb = s->vdp1_fb_override ? s->vdp1_fb_override : VDP1_FB_PTR(s, s->fb_draw);
     c->meshfb = s->vdp1_mesh_override ? s->vdp1_mesh_override
                                       : s->vdp1_meshfb[s->fb_draw];
     c->sys_x1 = FB_W - 1;
@@ -141,10 +346,15 @@ static void vctx_init(vctx *c, saturn *s)
     c->usr_y1 = FB_H - 1;
 }
 
+static inline uint16_t vram16_p(const uint8_t *vram, uint32_t a)
+{
+    a &= (VDP1_VRAM_SZ - 1u);
+    return (uint16_t)((vram[a] << 8) | vram[(a + 1u) & (VDP1_VRAM_SZ - 1u)]);
+}
+
 static uint16_t vram16(saturn *s, uint32_t a)
 {
-    a &= (VDP1_VRAM_SZ - 1);
-    return (uint16_t)((s->vdp1_vram[a] << 8) | s->vdp1_vram[a + 1]);
+    return vram16_p(s->vdp1_vram, a);
 }
 
 /* Used only by the interpolation pass, which patches vertex words in place
@@ -408,6 +618,10 @@ static int line_step(linestep *L)
  * and patching a plausible-looking wrong one. */
 static void pixprobe(vctx *c, int32_t x, int32_t y, uint16_t colour)
 {
+#ifdef __3DS__
+    (void)c; (void)x; (void)y; (void)colour;
+    return;
+#else
     static int px = -2, py = -2;
     if (px == -2) {
         const char *e = getenv("SATURN_V1PIX");
@@ -421,13 +635,18 @@ static void pixprobe(vctx *c, int32_t x, int32_t y, uint16_t colour)
            (unsigned long long)c->s->clk, x, y, c->cur_addr,
            c->cur_ctrl & 0xFu, c->cur_ctrl, c->cur_pmod, c->cur_colr,
            c->cur_srca, colour);
+#endif
 }
 
 static void put(vctx *c, int32_t x, int32_t y, uint16_t colour, uint16_t pmod)
 {
     uint32_t o;
     int mesh = (pmod & 0x0100u) != 0;
+#ifdef __3DS__
+    const int mesh_blend = 0;
+#else
     static int mesh_blend = -1;
+#endif
 
     if (x < 0 || y < 0 || x >= FB_W) return;
     if (x > c->sys_x1 || y > c->sys_y1) return;
@@ -448,7 +667,9 @@ static void put(vctx *c, int32_t x, int32_t y, uint16_t colour, uint16_t pmod)
      * for character shadows, and averaging the mesh colour with the road turns
      * those shadows into conspicuous solid brown polygons.  The smoother
      * transparent-mesh enhancement remains available explicitly. */
+#ifndef __3DS__
     if (mesh_blend < 0) mesh_blend = getenv("SATURN_MESHBLEND") != NULL;
+#endif
     if (mesh && !mesh_blend && (((x + y) & 1) != 0)) return;
 
     /* Clipping, texture/Gouraud sampling and mesh use the original draw Y.
@@ -507,6 +728,12 @@ static void put(vctx *c, int32_t x, int32_t y, uint16_t colour, uint16_t pmod)
     }
 
     pixprobe(c, x, y, colour);
+#ifdef __3DS__
+    {
+        uint16_t be = __builtin_bswap16(colour);
+        memcpy(c->fb + o, &be, 2u);
+    }
+#else
     if (mesh && mesh_blend) {
         /* Ymir's enhancement renders mesh commands to a second colour
          * framebuffer.  Keeping the normal framebuffer untouched is crucial:
@@ -520,6 +747,7 @@ static void put(vctx *c, int32_t x, int32_t y, uint16_t colour, uint16_t pmod)
         /* A later ordinary sprite erases an earlier mesh at this pixel. */
         c->meshfb[o] = c->meshfb[o + 1] = 0;
     }
+#endif
     c->pixels++;
 }
 
@@ -543,9 +771,16 @@ static inline void put_replace(vctx *c, int32_t x, int32_t y, uint16_t colour)
 
     o = ((uint32_t)y * FB_W + (uint32_t)x) * 2u;
     pixprobe(c, x, y, colour);
+#ifdef __3DS__
+    {
+        uint16_t be = __builtin_bswap16(colour);
+        memcpy(c->fb + o, &be, 2u);
+    }
+#else
     c->fb[o]     = (uint8_t)(colour >> 8);
     c->fb[o + 1] = (uint8_t)colour;
     c->meshfb[o] = c->meshfb[o + 1] = 0;
+#endif
     c->pixels++;
 }
 
@@ -553,7 +788,7 @@ static inline void put_replace(vctx *c, int32_t x, int32_t y, uint16_t colour)
 static uint16_t texel(vctx *c, uint32_t chr, uint32_t texpos, uint32_t tx,
                       uint16_t colr, uint16_t pmod, int *transparent)
 {
-    saturn *s = c->s;
+    const uint8_t *vram = c->vram;
     /* CMDPMOD: colour mode is bits 5-3; bits 2-0 are the colour-calculation
      * field (gouraud etc.) and bit 6 is SPD ("draw index 0"). Reading the
      * mode from bits 2-0 misdecoded every sprite whose colour-calc bits were
@@ -578,7 +813,7 @@ static uint16_t texel(vctx *c, uint32_t chr, uint32_t texpos, uint32_t tx,
                * sprite-type decode does the rest. */
     case 1: { /* 16 colour, lookup table */
         uint32_t byte = chr + texpos / 2u;
-        uint8_t  b    = s->vdp1_vram[byte & (VDP1_VRAM_SZ - 1)];
+        uint8_t  b    = vram[byte & (VDP1_VRAM_SZ - 1)];
         idx = (tx & 1) ? (b & 0x0F) : (b >> 4);
         /* END CODE. Per colour mode the all-ones value terminates the texture
          * line, and the pixel itself is skipped exactly like a transparent one
@@ -591,7 +826,7 @@ static uint16_t texel(vctx *c, uint32_t chr, uint32_t texpos, uint32_t tx,
         if (mode == 1) {
             /* CLUT: 16 entries at CMDCOLR*8; entries pass through verbatim
              * (they may be RGB values or palette codes). */
-            v = vram16(s, ((uint32_t)colr << 3) + idx * 2u);
+            v = vram16_p(vram, ((uint32_t)colr << 3) + idx * 2u);
         } else {
             /* Bank mode ORs the index into a bank whose low bits the hardware
              * MASKS OFF -- it does not ADD (Ymir VDP1PlotTexturedQuad
@@ -609,7 +844,7 @@ static uint16_t texel(vctx *c, uint32_t chr, uint32_t texpos, uint32_t tx,
         static const uint16_t bankmask[3] = { 0xFFC0u, 0xFF80u, 0xFF00u };
         static const uint16_t idxmask[3]  = { 0x003Fu, 0x007Fu, 0x00FFu };
         uint32_t byte = chr + texpos;
-        idx = s->vdp1_vram[byte & (VDP1_VRAM_SZ - 1)];
+        idx = vram[byte & (VDP1_VRAM_SZ - 1)];
         if (idx == 0xFFu && !ecd) { *transparent = 1; return 0; }   /* end code */
         if (idx == 0 && !spd) { *transparent = 1; return 0; }
         v = (uint16_t)((colr & bankmask[mode - 2]) | (idx & idxmask[mode - 2]));
@@ -617,7 +852,7 @@ static uint16_t texel(vctx *c, uint32_t chr, uint32_t texpos, uint32_t tx,
     }
     default: { /* 5: RGB555 direct */
         uint32_t byte = chr + texpos * 2u;
-        v = vram16(s, byte);
+        v = vram16_p(vram, byte);
         if (v == 0x7FFFu && !ecd) { *transparent = 1; return 0; }   /* end code */
         if (!(v & 0x8000u) && !spd) { *transparent = 1; return 0; }
         break;
@@ -638,10 +873,10 @@ static uint16_t shade(vctx *c, uint16_t base, uint32_t grda, int use_g,
     if (umax <= 0) umax = 1;
     if (vmax <= 0) vmax = 1;
 
-    g0 = vram16(c->s, grda * 8u + 0);   /* A */
-    g1 = vram16(c->s, grda * 8u + 2);   /* B */
-    g2 = vram16(c->s, grda * 8u + 4);   /* C */
-    g3 = vram16(c->s, grda * 8u + 6);   /* D */
+    g0 = vram16_p(c->vram, grda * 8u + 0);   /* A */
+    g1 = vram16_p(c->vram, grda * 8u + 2);   /* B */
+    g2 = vram16_p(c->vram, grda * 8u + 4);   /* C */
+    g3 = vram16_p(c->vram, grda * 8u + 6);   /* D */
 
     ru = (u * 32) / umax;
     rv = (v * 32) / vmax;
@@ -670,6 +905,36 @@ static uint16_t shade(vctx *c, uint16_t base, uint32_t grda, int use_g,
         /* Gouraud changes RGB component bits, preserving the input MSB.
          * Forcing it on converts palette-coded dots into direct RGB. */
         return (uint16_t)((base & 0x8000u) | br | (bg << 5) | (bb << 10));
+    }
+}
+
+/* Exact fast uint32 divmod for den <= 512 (eliminates ARM11 __aeabi_uidivmod
+ * per scanline in VDP1 distorted/scaled quads). Mathematically 100% identical
+ * to (num / den, num % den): since R = floor(2^32 / den), q = (num * R) >> 32
+ * is always floor(num/den) or floor(num/den) - 1, corrected in one compare. */
+static uint32_t g_vdp1_recip[513];
+static int      g_vdp1_recip_ready;
+static void vdp1_recip_init(void)
+{
+    g_vdp1_recip[0] = 0u;
+    g_vdp1_recip[1] = 0xFFFFFFFFu;
+    for (uint32_t d = 2u; d <= 512u; d++)
+        g_vdp1_recip[d] = (uint32_t)((1ULL << 32) / d);
+    g_vdp1_recip_ready = 1;
+}
+static inline void vdp1_divmod(uint32_t num, uint32_t den, uint32_t *q, uint32_t *r)
+{
+    if (den == num) { *q = 1u; *r = 0u; return; }
+    if (den == 1u)  { *q = num; *r = 0u; return; }
+    if (__builtin_expect(den <= 512u, 1)) {
+        uint32_t qq = (uint32_t)(((uint64_t)num * g_vdp1_recip[den]) >> 32);
+        uint32_t rr = num - qq * den;
+        if (rr >= den) { qq++; rr -= den; }
+        *q = qq;
+        *r = rr;
+    } else {
+        *q = num / den;
+        *r = num % den;
     }
 }
 
@@ -716,7 +981,8 @@ static void quad(vctx *c, int32_t xa, int32_t ya, int32_t xb, int32_t yb,
      * register state at the hardware-visible instant, but the CPU never
      * enters the pixel loops below. The compute renderer consumes these in
      * exact submission order and keeps both Saturn framebuffers persistent. */
-    {
+#ifndef __3DS__
+    if (vdp1_gpu_is_bound(c->s)) {
         saturn_vk_vdp1_op op;
         memset(&op, 0, sizeof op);
         op.kind = SATURN_VK_VDP1_QUAD;
@@ -739,10 +1005,952 @@ static void quad(vctx *c, int32_t xa, int32_t ya, int32_t xb, int32_t yb,
             return;
         }
     }
+#endif
+
+    if (__builtin_expect(!g_vdp1_recip_ready, 0)) vdp1_recip_init();
+
+    /* Fast path for axis-aligned textured replace-mode sprites (covers normal,
+     * scaled, and axis-aligned distorted sprites — 99% of 2D Saturn titles!).
+     * Exact same texel mapping, clipping, and pixel accounting as quad(). */
+    if (textured && fast_replace && !use_g && !(c->draw_flags & SATURN_VDP1_DIE) &&
+        tw > 0 && th > 0 && xa == xd && xb == xc && ya == yb && yc == yd) {
+        int32_t dx = xb - xa, dy = yd - ya;
+        int32_t adx = abs(dx), ady = abs(dy);
+        if (adx > 0 && ady > 0 && adx == abs(se13(dx)) && ady == abs(se13(dy)) &&
+            adx <= 0xFFF && ady <= 0xFFF) {
+            const uint8_t *vram = c->vram;
+            uint8_t *fb = c->fb;
+#ifndef __3DS__
+            uint8_t *mesh = c->meshfb;
+#endif
+            unsigned mode = (pmod >> 3) & 7u;
+            unsigned spd  = (pmod >> 6) & 1u;
+            unsigned ecd  = (pmod >> 7) & 1u;
+            /* Unified big-endian 16-entry LUT for BOTH mode 0 (bank) and mode 1
+             * (CLUT): eliminates per-pixel mode branch & byte-swap on writes! */
+            uint16_t lut_be[16];
+            if (mode == 1u) {
+                uint32_t lb = (uint32_t)colr << 3;
+                for (unsigned k = 0; k < 16u; k++)
+                    memcpy(&lut_be[k], vram + ((lb + k * 2u) & (VDP1_VRAM_SZ - 2u)), 2u);
+            } else if (mode == 0u) {
+                uint16_t bank0 = (uint16_t)(colr & 0xFFF0u);
+                for (unsigned k = 0; k < 16u; k++) {
+                    uint16_t v = (uint16_t)(bank0 | k);
+                    lut_be[k] = __builtin_bswap16(v);
+                }
+            }
+            int32_t max_x = c->sys_x1 < (FB_W - 1) ? c->sys_x1 : (FB_W - 1);
+            int32_t max_y = c->sys_y1 < (FB_H - 1) ? c->sys_y1 : (FB_H - 1);
+            int32_t xstep = (dx > 0) ? 1 : -1;
+            int32_t ystep = (dy > 0) ? 1 : -1;
+            int32_t n = adx;
+            uint32_t tx_den = (uint32_t)n + 1u;
+            int one_to_one_x = (tx_den == tw);
+            uint32_t tx_q = 1u, tx_r = 0u;
+            if (!one_to_one_x) vdp1_divmod(tw, tx_den, &tx_q, &tx_r);
+            uint32_t ty_den = (uint32_t)ady + 1u;
+            uint32_t ty_q = 1u, ty_r = 0u;
+            if (ty_den != th) vdp1_divmod(th, ty_den, &ty_q, &ty_r);
+            uint32_t ty_base = 0, ty_acc = 0;
+            int32_t j_start = 0, j_end = n;
+            /* Pre-clip horizontal span [j_start .. j_end] to [0 .. max_x]. */
+            if (xstep > 0) {
+                if (xa > max_x || xb < 0) return;
+                if (xa < 0) j_start = -xa;
+                if (xb > max_x) j_end = max_x - xa;
+            } else {
+                if (xb > max_x || xa < 0) return;
+                if (xa > max_x) j_start = xa - max_x;
+                if (xb < 0) j_end = xa;
+            }
+            if (j_start > j_end) return;
+
+            /* Advance initial tx_base/tx_acc to j_start once (fits in 32-bit!). */
+            uint32_t tx_init_base = 0, tx_init_acc = 0;
+            if (!one_to_one_x && j_start > 0) {
+                uint32_t num = (uint32_t)j_start * tw;
+                tx_init_base = num / tx_den;
+                tx_init_acc  = num % tx_den;
+            }
+            uint32_t drawn = 0;
+            static const uint16_t bmask8[3] = { 0xFFC0u, 0xFF80u, 0xFF00u };
+            static const uint16_t imask8[3] = { 0x003Fu, 0x007Fu, 0x00FFu };
+            uint16_t bank8 = (mode >= 2u && mode <= 4u) ? (uint16_t)(colr & bmask8[mode - 2u]) : 0u;
+            uint16_t idxm8 = (mode >= 2u && mode <= 4u) ? imask8[mode - 2u] : 0u;
+
+            for (int32_t i = 0; i <= ady; i++) {
+                int32_t py = ya + i * ystep;
+                uint32_t ty = ty_base;
+                ty_base += ty_q; ty_acc += ty_r;
+                if (ty_acc >= ty_den) { ty_base++; ty_acc -= ty_den; }
+                if (py < 0 || py > max_y) continue;
+                if (flip & 2u) ty = th - 1u - ty;
+                if (ty >= th) ty = th - 1u;
+                uint32_t row_texel = ty * tw;
+                uint32_t row_fb = (uint32_t)py * FB_W;
+
+                if (one_to_one_x && mode <= 1u) {
+                    /* Ultra-fast 1:1 4bpp bank/CLUT path (unflipped & h-flipped,
+                     * supporting BOTH ecd=1 [100% of Princess Crown!] and ecd=0). */
+                    uint32_t row_byte = chr + (row_texel >> 1);
+                    int32_t px = xa + j_start * xstep;
+                    int32_t px_step_b = xstep * 2;
+                    uint8_t *dst = fb + (row_fb + (uint32_t)px) * 2u;
+#ifndef __3DS__
+                    uint8_t *mdst = mesh + (row_fb + (uint32_t)px) * 2u;
+#endif
+                    if (ecd && !spd && !(flip & 1u) && row_byte + ((uint32_t)j_end >> 1) < VDP1_VRAM_SZ) {
+                        /* ecd=1, spd=0 unflipped: 4-byte (8-pixel) zero-skip +
+                         * single 32-bit dual-pixel store when both nibbles opaque! */
+                        int32_t j = j_start;
+                        if (j & 1) {
+                            uint8_t b = vram[row_byte + ((uint32_t)j >> 1)];
+                            uint32_t idx = b & 0x0Fu;
+                            if (idx != 0u) {
+                                memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            dst += px_step_b;
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                            j++;
+                        }
+                        const uint8_t *src = vram + row_byte + ((uint32_t)j >> 1);
+                        int32_t px_step_2 = px_step_b * 2;
+                        int32_t px_step_8 = px_step_b * 8;
+                        for (; j + 7 <= j_end; j += 8) {
+                            uint32_t w4;
+                            memcpy(&w4, src, 4u);
+                            if (w4 == 0u) {
+                                src += 4;
+                                dst += px_step_8;
+#ifndef __3DS__
+                                mdst += px_step_8;
+#endif
+                                continue;
+                            }
+                            for (int k = 0; k < 4; k++, dst += px_step_2) {
+                                uint8_t b = *src++;
+                                if (b == 0u) {
+#ifndef __3DS__
+                                    mdst += px_step_2;
+#endif
+                                    continue;
+                                }
+                                uint32_t hi = (uint32_t)(b >> 4);
+                                uint32_t lo = b & 0x0Fu;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                                if (hi && lo) {
+                                    if (xstep > 0) {
+                                        uint32_t pair = (uint32_t)lut_be[hi] | ((uint32_t)lut_be[lo] << 16);
+                                        memcpy(dst, &pair, 4u);
+#ifndef __3DS__
+                                        memset(mdst, 0, 4u);
+#endif
+                                    } else {
+                                        uint32_t pair = (uint32_t)lut_be[lo] | ((uint32_t)lut_be[hi] << 16);
+                                        memcpy(dst - 2, &pair, 4u);
+#ifndef __3DS__
+                                        memset(mdst - 2, 0, 4u);
+#endif
+                                    }
+                                    drawn += 2u;
+#ifndef __3DS__
+                                    mdst += px_step_2;
+#endif
+                                    continue;
+                                }
+#endif
+                                if (hi) {
+                                    memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                    mdst[0] = mdst[1] = 0;
+#endif
+                                    drawn++;
+                                }
+                                if (lo) {
+                                    memcpy(dst + px_step_b, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                    mdst[px_step_b] = mdst[px_step_b + 1] = 0;
+#endif
+                                    drawn++;
+                                }
+#ifndef __3DS__
+                                mdst += px_step_2;
+#endif
+                            }
+                        }
+                        for (; j + 1 <= j_end; j += 2, dst += px_step_2) {
+                            uint8_t b = *src++;
+                            if (b == 0u) {
+#ifndef __3DS__
+                                mdst += px_step_2;
+#endif
+                                continue;
+                            }
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            uint32_t lo = b & 0x0Fu;
+                            if (hi) {
+                                memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            if (lo) {
+                                memcpy(dst + px_step_b, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                mdst[px_step_b] = mdst[px_step_b + 1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_2;
+#endif
+                        }
+                        if (j == j_end) {
+                            uint8_t b = *src;
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (hi != 0u) {
+                                memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                        }
+                    } else if (ecd && !spd && (flip & 1u) && row_byte + ((tw - 1u) >> 1) < VDP1_VRAM_SZ) {
+                        /* ecd=1, spd=0 h-flipped: 4-byte zero-skip + dual-pixel store. */
+                        int32_t j = j_start;
+                        uint32_t tx = tw - 1u - (uint32_t)j;
+                        if ((tx & 1u) == 0u) {
+                            uint8_t b = vram[row_byte + (tx >> 1)];
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (hi != 0u) {
+                                memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            dst += px_step_b;
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                            j++;
+                            tx--;
+                        }
+                        const uint8_t *src = vram + row_byte + (tx >> 1);
+                        int32_t px_step_2 = px_step_b * 2;
+                        int32_t px_step_8 = px_step_b * 8;
+                        for (; j + 7 <= j_end; j += 8) {
+                            uint32_t w4;
+                            memcpy(&w4, src - 3, 4u);
+                            if (w4 == 0u) {
+                                src -= 4;
+                                dst += px_step_8;
+#ifndef __3DS__
+                                mdst += px_step_8;
+#endif
+                                continue;
+                            }
+                            for (int k = 0; k < 4; k++, dst += px_step_2) {
+                                uint8_t b = *src--;
+                                if (b == 0u) {
+#ifndef __3DS__
+                                    mdst += px_step_2;
+#endif
+                                    continue;
+                                }
+                                uint32_t lo = b & 0x0Fu;
+                                uint32_t hi = (uint32_t)(b >> 4);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+                                if (lo && hi) {
+                                    if (xstep > 0) {
+                                        uint32_t pair = (uint32_t)lut_be[lo] | ((uint32_t)lut_be[hi] << 16);
+                                        memcpy(dst, &pair, 4u);
+#ifndef __3DS__
+                                        memset(mdst, 0, 4u);
+#endif
+                                    } else {
+                                        uint32_t pair = (uint32_t)lut_be[hi] | ((uint32_t)lut_be[lo] << 16);
+                                        memcpy(dst - 2, &pair, 4u);
+#ifndef __3DS__
+                                        memset(mdst - 2, 0, 4u);
+#endif
+                                    }
+                                    drawn += 2u;
+#ifndef __3DS__
+                                    mdst += px_step_2;
+#endif
+                                    continue;
+                                }
+#endif
+                                if (lo) {
+                                    memcpy(dst, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                    mdst[0] = mdst[1] = 0;
+#endif
+                                    drawn++;
+                                }
+                                if (hi) {
+                                    memcpy(dst + px_step_b, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                    mdst[px_step_b] = mdst[px_step_b + 1] = 0;
+#endif
+                                    drawn++;
+                                }
+#ifndef __3DS__
+                                mdst += px_step_2;
+#endif
+                            }
+                        }
+                        for (; j + 1 <= j_end; j += 2, dst += px_step_2) {
+                            uint8_t b = *src--;
+                            if (b == 0u) {
+#ifndef __3DS__
+                                mdst += px_step_2;
+#endif
+                                continue;
+                            }
+                            uint32_t lo = b & 0x0Fu;
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (lo) {
+                                memcpy(dst, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            if (hi) {
+                                memcpy(dst + px_step_b, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[px_step_b] = mdst[px_step_b + 1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_2;
+#endif
+                        }
+                        if (j == j_end) {
+                            uint8_t b = *src;
+                            uint32_t lo = b & 0x0Fu;
+                            if (lo != 0u) {
+                                memcpy(dst, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                        }
+                    } else if (!ecd && !spd && !(flip & 1u) && row_byte + ((uint32_t)j_end >> 1) < VDP1_VRAM_SZ) {
+                        /* Unflipped pair-wise 4bpp decode: 1 byte load per 2 pixels! */
+                        int32_t j = j_start;
+                        if (j & 1) {
+                            uint8_t b = vram[row_byte + ((uint32_t)j >> 1)];
+                            uint32_t idx = b & 0x0Fu;
+                            if (idx != 0u && idx != 0x0Fu) {
+                                memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            dst += px_step_b;
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                            j++;
+                        }
+                        const uint8_t *src = vram + row_byte + ((uint32_t)j >> 1);
+                        int32_t px_step_2 = px_step_b * 2;
+                        for (; j + 1 <= j_end; j += 2, dst += px_step_2) {
+                            uint8_t b = *src++;
+                            if (b == 0u) {
+#ifndef __3DS__
+                                mdst += px_step_2;
+#endif
+                                continue;
+                            }
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (hi != 0u && hi != 0x0Fu) {
+                                memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            uint32_t lo = b & 0x0Fu;
+                            if (lo != 0u && lo != 0x0Fu) {
+                                memcpy(dst + px_step_b, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                mdst[px_step_b] = mdst[px_step_b + 1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_2;
+#endif
+                        }
+                        if (j == j_end) {
+                            uint8_t b = *src;
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (hi != 0u && hi != 0x0Fu) {
+                                memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                        }
+                    } else if (!ecd && !spd && (flip & 1u) && row_byte + ((tw - 1u) >> 1) < VDP1_VRAM_SZ) {
+                        /* H-flipped pair-wise 4bpp decode (every left-facing sprite!). */
+                        int32_t j = j_start;
+                        uint32_t tx = tw - 1u - (uint32_t)j;
+                        if ((tx & 1u) == 0u) {
+                            uint8_t b = vram[row_byte + (tx >> 1)];
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (hi != 0u && hi != 0x0Fu) {
+                                memcpy(dst, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            dst += px_step_b;
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                            j++;
+                            tx--;
+                        }
+                        const uint8_t *src = vram + row_byte + (tx >> 1);
+                        int32_t px_step_2 = px_step_b * 2;
+                        for (; j + 1 <= j_end; j += 2, dst += px_step_2) {
+                            uint8_t b = *src--;
+                            if (b == 0u) {
+#ifndef __3DS__
+                                mdst += px_step_2;
+#endif
+                                continue;
+                            }
+                            uint32_t lo = b & 0x0Fu;
+                            if (lo != 0u && lo != 0x0Fu) {
+                                memcpy(dst, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                            uint32_t hi = (uint32_t)(b >> 4);
+                            if (hi != 0u && hi != 0x0Fu) {
+                                memcpy(dst + px_step_b, &lut_be[hi], 2u);
+#ifndef __3DS__
+                                mdst[px_step_b] = mdst[px_step_b + 1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_2;
+#endif
+                        }
+                        if (j == j_end) {
+                            uint8_t b = *src;
+                            uint32_t lo = b & 0x0Fu;
+                            if (lo != 0u && lo != 0x0Fu) {
+                                memcpy(dst, &lut_be[lo], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+                        }
+                    } else {
+                        for (int32_t j = j_start; j <= j_end; j++, dst += px_step_b) {
+                            uint32_t tx = (flip & 1u) ? (tw - 1u - (uint32_t)j) : (uint32_t)j;
+                            uint8_t b = vram[(row_byte + (tx >> 1)) & (VDP1_VRAM_SZ - 1u)];
+                            uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                            if ((!ecd && idx == 0x0Fu) || (!spd && idx == 0u)) {
+#ifndef __3DS__
+                                mdst += px_step_b;
+#endif
+                                continue;
+                            }
+                            memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                            mdst[0] = mdst[1] = 0;
+                            mdst += px_step_b;
+#endif
+                            drawn++;
+                        }
+                    }
+                } else if (mode <= 1u && !spd && (chr + ((row_texel + tw - 1u) >> 1)) < VDP1_VRAM_SZ) {
+                    /* Fast scaled 4bpp path (zoomed sprites in combat/towns, ecd=1 & ecd=0!). */
+                    const uint8_t *src_row = vram + chr + (row_texel >> 1);
+                    uint32_t txb = tx_init_base, txa = tx_init_acc;
+                    int32_t px = xa + j_start * xstep;
+                    int32_t px_step_b = xstep * 2;
+                    uint8_t *dst = fb + (row_fb + (uint32_t)px) * 2u;
+#ifndef __3DS__
+                    uint8_t *mdst = mesh + (row_fb + (uint32_t)px) * 2u;
+#endif
+                    int hflip = (flip & 1u) != 0;
+                    if (ecd) {
+                        for (int32_t j = j_start; j <= j_end; j++, dst += px_step_b) {
+                            uint32_t tx = txb;
+                            txb += tx_q; txa += tx_r;
+                            if (txa >= tx_den) { txb++; txa -= tx_den; }
+                            if (hflip) tx = tw - 1u - tx;
+                            if (tx >= tw) tx = tw - 1u;
+                            uint8_t b = src_row[tx >> 1];
+                            uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                            if (idx != 0u) {
+                                memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                        }
+                    } else {
+                        for (int32_t j = j_start; j <= j_end; j++, dst += px_step_b) {
+                            uint32_t tx = txb;
+                            txb += tx_q; txa += tx_r;
+                            if (txa >= tx_den) { txb++; txa -= tx_den; }
+                            if (hflip) tx = tw - 1u - tx;
+                            if (tx >= tw) tx = tw - 1u;
+                            uint8_t b = src_row[tx >> 1];
+                            uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                            if (idx != 0u && idx != 0x0Fu) {
+                                memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                        }
+                    }
+                } else if (one_to_one_x && mode >= 5u && !(flip & 1u) && xstep == 1 &&
+                           (chr + (row_texel + (uint32_t)j_end + 1u) * 2u) <= VDP1_VRAM_SZ) {
+                    /* Ultra-fast 1:1 unflipped RGB555 path (FMV movies & full-color sprites). */
+                    const uint8_t *src = vram + chr + (row_texel + (uint32_t)j_start) * 2u;
+                    int32_t px = xa + j_start;
+                    uint8_t *dst = fb + (row_fb + (uint32_t)px) * 2u;
+                    uint32_t cnt = (uint32_t)(j_end - j_start + 1);
+#ifndef __3DS__
+                    uint8_t *mdst = mesh + (row_fb + (uint32_t)px) * 2u;
+#endif
+                    if (spd && ecd) {
+                        memcpy(dst, src, (size_t)cnt * 2u);
+#ifndef __3DS__
+                        memset(mdst, 0, (size_t)cnt * 2u);
+#endif
+                        drawn += cnt;
+                    } else {
+                        for (uint32_t k = 0; k < cnt; k++, src += 2, dst += 2) {
+                            uint16_t raw;
+                            memcpy(&raw, src, 2u);
+                            uint16_t v = __builtin_bswap16(raw);
+                            if ((!ecd && v == 0x7FFFu) || (!spd && !(v & 0x8000u))) {
+#ifndef __3DS__
+                                mdst += 2;
+#endif
+                                continue;
+                            }
+                            memcpy(dst, &raw, 2u);
+#ifndef __3DS__
+                            mdst[0] = mdst[1] = 0;
+                            mdst += 2;
+#endif
+                            drawn++;
+                        }
+                    }
+                } else {
+                    uint32_t txb = tx_init_base, txa = tx_init_acc;
+                    int32_t px = xa + j_start * xstep;
+                    int32_t px_step_b = xstep * 2;
+                    uint8_t *dst = fb + (row_fb + (uint32_t)px) * 2u;
+#ifndef __3DS__
+                    uint8_t *mdst = mesh + (row_fb + (uint32_t)px) * 2u;
+#endif
+                    for (int32_t j = j_start; j <= j_end; j++, dst += px_step_b) {
+                        uint32_t tx;
+                        if (one_to_one_x) {
+                            tx = (uint32_t)j;
+                        } else {
+                            tx = txb;
+                            txb += tx_q; txa += tx_r;
+                            if (txa >= tx_den) { txb++; txa -= tx_den; }
+                        }
+                        if (flip & 1u) tx = tw - 1u - tx;
+                        if (tx >= tw) tx = tw - 1u;
+                        if (mode <= 1u) {
+                            uint8_t b = vram[(chr + ((row_texel + tx) >> 1)) & (VDP1_VRAM_SZ - 1u)];
+                            uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                            if ((!ecd && idx == 0x0Fu) || (!spd && idx == 0u)) goto skip_px;
+                            memcpy(dst, &lut_be[idx], 2u);
+                        } else if (mode <= 4u) {
+                            uint32_t idx = vram[(chr + row_texel + tx) & (VDP1_VRAM_SZ - 1u)];
+                            if ((!ecd && idx == 0xFFu) || (!spd && idx == 0u)) goto skip_px;
+                            uint16_t v = (uint16_t)(bank8 | (idx & idxm8));
+                            uint16_t be = __builtin_bswap16(v);
+                            memcpy(dst, &be, 2u);
+                        } else {
+                            uint32_t bo = (chr + (row_texel + tx) * 2u) & (VDP1_VRAM_SZ - 2u);
+                            uint16_t v = (uint16_t)((vram[bo] << 8) | vram[bo + 1u]);
+                            if ((!ecd && v == 0x7FFFu) || (!spd && !(v & 0x8000u))) goto skip_px;
+                            dst[0] = vram[bo];
+                            dst[1] = vram[bo + 1u];
+                        }
+#ifndef __3DS__
+                        mdst[0] = mdst[1] = 0;
+#endif
+                        drawn++;
+skip_px:
+#ifndef __3DS__
+                        mdst += px_step_b;
+#endif
+                        ;
+                    }
+                }
+            }
+            c->pixels += drawn;
+            return;
+        }
+    }
 
     /* Left edge A->D, right edge B->C, both walked over `steps` increments. */
     edge_setup(&eL, xa, ya, xd, yd, steps);
     edge_setup(&eR, xb, yb, xc, yc, steps);
+
+    uint32_t ty_den = (uint32_t)steps + 1u;
+    uint32_t ty_q = 0u, ty_r = 0u;
+    if (textured) vdp1_divmod(th, ty_den, &ty_q, &ty_r);
+    uint32_t ty_base = 0u, ty_acc = 0u;
+
+    /* Fast path for non-rectangular distorted 4bpp replace-mode quads
+     * (mode 0 bank / mode 1 CLUT, spd=0, ecd=0 or 1 — Princess Crown's
+     * animated skeletal characters, limbs, swords, capes, and rotated quads!).
+     * Zero per-row divides, pre-swapped lut_be[16], inline line_step, and
+     * zero per-pixel bounds checks when the span is inside the clip rect. */
+    if (textured && fast_replace && !use_g && !(c->draw_flags & SATURN_VDP1_DIE) &&
+        tw > 0 && th > 0 && ((pmod >> 3) & 7u) <= 1u && !((pmod >> 6) & 1u) &&
+        (chr + ((th * tw) >> 1)) <= VDP1_VRAM_SZ) {
+        const uint8_t *vram = c->vram;
+        uint8_t *fb = c->fb;
+#ifndef __3DS__
+        uint8_t *mesh = c->meshfb;
+#endif
+        unsigned mode = (pmod >> 3) & 7u;
+        unsigned ecd  = (pmod >> 7) & 1u;
+        int hflip     = (flip & 1u) != 0;
+        uint16_t lut_be[16];
+        if (mode == 1u) {
+            uint32_t lb = (uint32_t)colr << 3;
+            for (unsigned k = 0; k < 16u; k++)
+                memcpy(&lut_be[k], vram + ((lb + k * 2u) & (VDP1_VRAM_SZ - 2u)), 2u);
+        } else {
+            uint16_t bank0 = (uint16_t)(colr & 0xFFF0u);
+            for (unsigned k = 0; k < 16u; k++) {
+                uint16_t v = (uint16_t)(bank0 | k);
+                lut_be[k] = __builtin_bswap16(v);
+            }
+        }
+        const int32_t max_x = c->sys_x1 < (FB_W - 1) ? c->sys_x1 : (FB_W - 1);
+        const int32_t max_y = c->sys_y1 < (FB_H - 1) ? c->sys_y1 : (FB_H - 1);
+        uint32_t drawn = 0u;
+        uint32_t prev_tx_den = 0u, prev_tx_q = 0u, prev_tx_r = 0u;
+
+        for (int32_t i = 0; i <= steps; i++) {
+            int32_t lx = eL.x, ly = eL.y;
+            int32_t rx = eR.x, ry = eR.y;
+            edge_step(&eL);
+            edge_step(&eR);
+
+            uint32_t ty = ty_base;
+            ty_base += ty_q; ty_acc += ty_r;
+            if (ty_acc >= ty_den) { ty_base++; ty_acc -= ty_den; }
+            if (flip & 2u) ty = th - 1u - ty;
+            if (ty >= th) ty = th - 1u;
+            const uint8_t *trow = vram + chr + ((ty * tw) >> 1);
+
+            int32_t sd = abs(rx - lx);
+            int32_t sv = abs(ry - ly);
+            int32_t n  = sd > sv ? sd : sv;
+            if (n < 0) n = 0;
+            if (n > 4096) n = 4096;
+            uint32_t tx_den = (uint32_t)n + 1u;
+            uint32_t tx_q, tx_r, tx_base = 0u, tx_acc = 0u;
+            if (tx_den == prev_tx_den) {
+                tx_q = prev_tx_q; tx_r = prev_tx_r;
+            } else {
+                vdp1_divmod(tw, tx_den, &tx_q, &tx_r);
+                prev_tx_den = tx_den; prev_tx_q = tx_q; prev_tx_r = tx_r;
+            }
+
+            /* Fast horizontal span (sheared/trapezoid quads): zero aa, linear dst! */
+            if (sv == 0 && sd < 2048) {
+                int32_t py = ly & 0x7FF;
+                if (py > max_y) continue;
+                int32_t xstep = (rx >= lx) ? 1 : -1;
+                if (lx >= 0 && lx <= max_x && rx >= 0 && rx <= max_x) {
+                    int32_t px_step_b = xstep * 2;
+                    uint8_t *dst = fb + ((uint32_t)py * FB_W + (uint32_t)lx) * 2u;
+#ifndef __3DS__
+                    uint8_t *mdst = mesh + ((uint32_t)py * FB_W + (uint32_t)lx) * 2u;
+#endif
+                    if (ecd) {
+                        for (int32_t j = 0; j <= n; j++, dst += px_step_b) {
+                            uint32_t tx = tx_base;
+                            tx_base += tx_q; tx_acc += tx_r;
+                            if (tx_acc >= tx_den) { tx_base++; tx_acc -= tx_den; }
+                            if (hflip) tx = tw - 1u - tx;
+                            if (tx >= tw) tx = tw - 1u;
+                            uint8_t b = trow[tx >> 1];
+                            uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                            if (idx != 0u) {
+                                memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                        }
+                    } else {
+                        for (int32_t j = 0; j <= n; j++, dst += px_step_b) {
+                            uint32_t tx = tx_base;
+                            tx_base += tx_q; tx_acc += tx_r;
+                            if (tx_acc >= tx_den) { tx_base++; tx_acc -= tx_den; }
+                            if (hflip) tx = tw - 1u - tx;
+                            if (tx >= tw) tx = tw - 1u;
+                            uint8_t b = trow[tx >> 1];
+                            uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                            if (idx != 0u && idx != 0x0Fu) {
+                                memcpy(dst, &lut_be[idx], 2u);
+#ifndef __3DS__
+                                mdst[0] = mdst[1] = 0;
+#endif
+                                drawn++;
+                            }
+#ifndef __3DS__
+                            mdst += px_step_b;
+#endif
+                        }
+                    }
+                } else {
+                    int32_t cur_x = lx;
+                    uint32_t row_fb = (uint32_t)py * FB_W;
+                    for (int32_t j = 0; j <= n; j++, cur_x += xstep) {
+                        uint32_t tx = tx_base;
+                        tx_base += tx_q; tx_acc += tx_r;
+                        if (tx_acc >= tx_den) { tx_base++; tx_acc -= tx_den; }
+                        int32_t px = cur_x & 0x7FF;
+                        if (px > max_x) continue;
+                        if (hflip) tx = tw - 1u - tx;
+                        if (tx >= tw) tx = tw - 1u;
+                        uint8_t b = trow[tx >> 1];
+                        uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                        if (idx == 0u || (!ecd && idx == 0x0Fu)) continue;
+                        uint32_t o = (row_fb + (uint32_t)px) * 2u;
+                        memcpy(fb + o, &lut_be[idx], 2u);
+#ifndef __3DS__
+                        mesh[o] = mesh[o + 1] = 0;
+#endif
+                        drawn++;
+                    }
+                }
+                continue;
+            }
+
+            /* General rotated/diagonal span with inline Bresenham + AA corner pixel. */
+            int32_t min_rx = lx < rx ? lx : rx, max_rx = lx > rx ? lx : rx;
+            int32_t min_ry = ly < ry ? ly : ry, max_ry = ly > ry ? ly : ry;
+            int span_in = (min_rx >= 1 && max_rx < max_x && min_ry >= 1 && max_ry < max_y);
+            linestep ln;
+            line_setup(&ln, lx, ly, rx, ry);
+            int aa = line_step(&ln);
+            int32_t cur_x = ln.x, cur_y = ln.y;
+            uint32_t l_acc = ln.accum;
+            const int32_t xm = ln.xMajInc, ym = ln.yMajInc, xn = ln.xMinInc, yn = ln.yMinInc;
+            const int32_t aax = ln.aaXInc, aay = ln.aaYInc;
+            const uint32_t l_num = ln.num, l_den = ln.den;
+            const int32_t l_tgt = (int32_t)ln.accumTarget;
+
+            if (span_in && ecd) {
+                const int32_t step_maj = (ym * FB_W + xm) * 2;
+                const int32_t step_min = (yn * FB_W + xn) * 2;
+                const int32_t step_aa  = (aay * FB_W + aax) * 2;
+                uint8_t *dst = fb + ((uint32_t)cur_y * FB_W + (uint32_t)cur_x) * 2u;
+#ifndef __3DS__
+                uint8_t *mdst = mesh + ((uint32_t)cur_y * FB_W + (uint32_t)cur_x) * 2u;
+#endif
+                for (int32_t j = 0; j <= n; j++) {
+                    uint8_t *pdst = dst;
+#ifndef __3DS__
+                    uint8_t *pmdst = mdst;
+#endif
+                    int aa_now = aa;
+                    dst += step_maj;
+#ifndef __3DS__
+                    mdst += step_maj;
+#endif
+                    l_acc -= l_num;
+                    if ((int32_t)l_acc <= l_tgt) {
+                        l_acc += l_den; dst += step_min;
+#ifndef __3DS__
+                        mdst += step_min;
+#endif
+                        aa = 1;
+                    } else {
+                        aa = 0;
+                    }
+                    uint32_t tx = tx_base;
+                    tx_base += tx_q; tx_acc += tx_r;
+                    if (tx_acc >= tx_den) { tx_base++; tx_acc -= tx_den; }
+                    if (hflip) tx = tw - 1u - tx;
+                    if (tx >= tw) tx = tw - 1u;
+                    uint8_t b = trow[tx >> 1];
+                    uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                    if (idx == 0u) continue;
+                    uint16_t be = lut_be[idx];
+                    memcpy(pdst, &be, 2u);
+#ifndef __3DS__
+                    pmdst[0] = pmdst[1] = 0;
+#endif
+                    drawn++;
+                    if (aa_now) {
+                        memcpy(pdst + step_aa, &be, 2u);
+#ifndef __3DS__
+                        pmdst[step_aa] = pmdst[step_aa + 1] = 0;
+#endif
+                        drawn++;
+                    }
+                }
+            } else if (span_in) {
+                const int32_t step_maj = (ym * FB_W + xm) * 2;
+                const int32_t step_min = (yn * FB_W + xn) * 2;
+                const int32_t step_aa  = (aay * FB_W + aax) * 2;
+                uint8_t *dst = fb + ((uint32_t)cur_y * FB_W + (uint32_t)cur_x) * 2u;
+#ifndef __3DS__
+                uint8_t *mdst = mesh + ((uint32_t)cur_y * FB_W + (uint32_t)cur_x) * 2u;
+#endif
+                for (int32_t j = 0; j <= n; j++) {
+                    uint8_t *pdst = dst;
+#ifndef __3DS__
+                    uint8_t *pmdst = mdst;
+#endif
+                    int aa_now = aa;
+                    dst += step_maj;
+#ifndef __3DS__
+                    mdst += step_maj;
+#endif
+                    l_acc -= l_num;
+                    if ((int32_t)l_acc <= l_tgt) {
+                        l_acc += l_den; dst += step_min;
+#ifndef __3DS__
+                        mdst += step_min;
+#endif
+                        aa = 1;
+                    } else {
+                        aa = 0;
+                    }
+                    uint32_t tx = tx_base;
+                    tx_base += tx_q; tx_acc += tx_r;
+                    if (tx_acc >= tx_den) { tx_base++; tx_acc -= tx_den; }
+                    if (hflip) tx = tw - 1u - tx;
+                    if (tx >= tw) tx = tw - 1u;
+                    uint8_t b = trow[tx >> 1];
+                    uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                    if (idx == 0u || idx == 0x0Fu) continue;
+                    uint16_t be = lut_be[idx];
+                    memcpy(pdst, &be, 2u);
+#ifndef __3DS__
+                    pmdst[0] = pmdst[1] = 0;
+#endif
+                    drawn++;
+                    if (aa_now) {
+                        memcpy(pdst + step_aa, &be, 2u);
+#ifndef __3DS__
+                        pmdst[step_aa] = pmdst[step_aa + 1] = 0;
+#endif
+                        drawn++;
+                    }
+                }
+            } else {
+                for (int32_t j = 0; j <= n; j++) {
+                    int32_t px = cur_x & 0x7FF, py = cur_y & 0x7FF;
+                    int32_t apx = (cur_x + aax) & 0x7FF, apy = (cur_y + aay) & 0x7FF;
+                    int aa_now = aa;
+                    cur_x += xm; cur_y += ym;
+                    l_acc -= l_num;
+                    if ((int32_t)l_acc <= l_tgt) { l_acc += l_den; cur_x += xn; cur_y += yn; aa = 1; }
+                    else                         { aa = 0; }
+                    uint32_t tx = tx_base;
+                    tx_base += tx_q; tx_acc += tx_r;
+                    if (tx_acc >= tx_den) { tx_base++; tx_acc -= tx_den; }
+                    if (hflip) tx = tw - 1u - tx;
+                    if (tx >= tw) tx = tw - 1u;
+                    uint8_t b = trow[tx >> 1];
+                    uint32_t idx = (tx & 1u) ? (b & 0x0Fu) : (uint32_t)(b >> 4);
+                    if (idx == 0u || (!ecd && idx == 0x0Fu)) continue;
+                    uint16_t be = lut_be[idx];
+                    if (px <= max_x && py <= max_y) {
+                        uint32_t o = ((uint32_t)py * FB_W + (uint32_t)px) * 2u;
+                        memcpy(fb + o, &be, 2u);
+#ifndef __3DS__
+                        mesh[o] = mesh[o + 1] = 0;
+#endif
+                        drawn++;
+                    }
+                    if (aa_now && apx <= max_x && apy <= max_y) {
+                        uint32_t ao = ((uint32_t)apy * FB_W + (uint32_t)apx) * 2u;
+                        memcpy(fb + ao, &be, 2u);
+#ifndef __3DS__
+                        mesh[ao] = mesh[ao + 1] = 0;
+#endif
+                        drawn++;
+                    }
+                }
+            }
+        }
+        c->pixels += drawn;
+        return;
+    }
+
+    /* Preload Gouraud vertex colors ONCE per quad (eliminates 4x vram16 +
+     * 2x software __divsi3 per pixel on ARM11!). */
+    int g_active = (use_g && grda != 0u);
+    int32_t g0r = 0, g0g = 0, g0b = 0, g1r = 0, g1g = 0, g1b = 0;
+    int32_t g2r = 0, g2g = 0, g2b = 0, g3r = 0, g3g = 0, g3b = 0;
+    uint32_t rv_q = 0u, rv_r = 0u, rv_base = 0u, rv_acc = 0u;
+    uint32_t rv_den = (uint32_t)(steps > 0 ? steps : 1);
+    if (g_active) {
+        uint16_t g0 = vram16_p(c->vram, grda * 8u + 0);
+        uint16_t g1 = vram16_p(c->vram, grda * 8u + 2);
+        uint16_t g2 = vram16_p(c->vram, grda * 8u + 4);
+        uint16_t g3 = vram16_p(c->vram, grda * 8u + 6);
+        g0r = g0 & 0x1F; g0g = (g0 >> 5) & 0x1F; g0b = (g0 >> 10) & 0x1F;
+        g1r = g1 & 0x1F; g1g = (g1 >> 5) & 0x1F; g1b = (g1 >> 10) & 0x1F;
+        g2r = g2 & 0x1F; g2g = (g2 >> 5) & 0x1F; g2b = (g2 >> 10) & 0x1F;
+        g3r = g3 & 0x1F; g3g = (g3 >> 5) & 0x1F; g3b = (g3 >> 10) & 0x1F;
+        rv_q = 32u / rv_den;
+        rv_r = 32u % rv_den;
+    }
 
     for (int32_t i = 0; i <= steps; i++) {
         int32_t lx, ly, rx, ry;
@@ -763,21 +1971,34 @@ static void quad(vctx *c, int32_t xa, int32_t ya, int32_t xb, int32_t yb,
          * pixel; its return value is the anti-alias flag for THAT pixel. */
         int aa = line_step(&ln);
 
-        /* These are exactly the old integer mappings, expressed as a
-         * quotient/remainder sequence. `ty` is invariant across this row;
-         * `tx_base` advances so iteration j is floor(j*tw/(n+1)). This removes
-         * two 64-bit divides from every textured pixel without changing a
-         * sampled texel or any raster geometry. */
         uint32_t ty = 0, row_texel = 0;
         uint32_t tx_base = 0, tx_q = 0, tx_r = 0, tx_acc = 0;
         uint32_t tx_den = (uint32_t)n + 1u;
         if (textured) {
-            ty = (uint32_t)((int64_t)i * (int64_t)th / (steps + 1));
+            ty = ty_base;
+            ty_base += ty_q; ty_acc += ty_r;
+            if (ty_acc >= ty_den) { ty_base++; ty_acc -= ty_den; }
             if (flip & 2u) ty = th - 1u - ty;
             if (ty >= th) ty = th - 1u;
             row_texel = ty * tw;
-            tx_q = tw / tx_den;
-            tx_r = tw % tx_den;
+            vdp1_divmod(tw, tx_den, &tx_q, &tx_r);
+        }
+
+        int32_t gr_l = 0, gg_l = 0, gb_l = 0, gr_r = 0, gg_r = 0, gb_r = 0;
+        uint32_t ru_den = (uint32_t)(n > 0 ? n : 1);
+        uint32_t ru_q = 0u, ru_r = 0u, ru_base = 0u, ru_acc = 0u;
+        if (g_active) {
+            int32_t rv = (int32_t)rv_base;
+            rv_base += rv_q; rv_acc += rv_r;
+            if (rv_acc >= rv_den) { rv_base++; rv_acc -= rv_den; }
+            int32_t irv = 32 - rv;
+            gr_l = g0r * irv + g3r * rv;
+            gg_l = g0g * irv + g3g * rv;
+            gb_l = g0b * irv + g3b * rv;
+            gr_r = g1r * irv + g2r * rv;
+            gg_r = g1g * irv + g2g * rv;
+            gb_r = g1b * irv + g2b * rv;
+            vdp1_divmod(32u, ru_den, &ru_q, &ru_r);
         }
 
         for (int32_t j = 0; j <= n; j++) {
@@ -793,15 +2014,13 @@ static void quad(vctx *c, int32_t xa, int32_t ya, int32_t xb, int32_t yb,
             aa = line_step(&ln);        /* flag belongs to the NEXT pixel */
             int transparent = 0;
             uint32_t tx = 0;
+            int32_t ru = 0;
+            if (g_active) {
+                ru = (int32_t)ru_base;
+                ru_base += ru_q; ru_acc += ru_r;
+                if (ru_acc >= ru_den) { ru_base++; ru_acc -= ru_den; }
+            }
 
-            /* NOTE: the Ymir TextureStepper DDA (ts_setup/ts_advance above) is
-             * NOT used here yet. Ported naively it failed tests/vdp1_quad
-             * ("RGB texel (7,7) got 80E6 want 80E7") -- it stops one texel
-             * short of the end, so the call ordering around
-             * ShouldStepTexel/StepTexel/StepPixel still needs deriving from
-             * vdp_renderer_sw.cpp rather than guessing. Until then keep the
-             * direct mapping, which is less accurate but correct at the
-             * endpoints. */
             if (textured) {
                 tx = tx_base;
                 tx_base += tx_q;
@@ -816,11 +2035,21 @@ static void quad(vctx *c, int32_t xa, int32_t ya, int32_t xb, int32_t yb,
                             colr, pmod, &transparent);
                 if (transparent) continue;
             }
-            col = shade(c, col, grda, use_g, j, i, n, steps);
+            if (g_active) {
+                int32_t iru = 32 - ru;
+                int32_t r = (gr_l * iru + gr_r * ru) >> 10;
+                int32_t g = (gg_l * iru + gg_r * ru) >> 10;
+                int32_t b = (gb_l * iru + gb_r * ru) >> 10;
+                int32_t br = (int32_t)( col        & 0x1F) + r - 16;
+                int32_t bg = (int32_t)((col >>  5) & 0x1F) + g - 16;
+                int32_t bb = (int32_t)((col >> 10) & 0x1F) + b - 16;
+                if (br < 0) br = 0; else if (br > 31) br = 31;
+                if (bg < 0) bg = 0; else if (bg > 31) bg = 31;
+                if (bb < 0) bb = 0; else if (bb > 31) bb = 31;
+                col = (uint16_t)((col & 0x8000u) | br | (bg << 5) | (bb << 10));
+            }
             if (fast_replace) put_replace(c, px, py, col);
             else              put(c, px, py, col, pmod);
-            /* Ymir: `if (aa) VDP1PlotPixel(line.AACoord(), ...)` with the same
-             * pixel parameters. This is the pixel that fills the staircase. */
             if (aa_now) {
                 if (fast_replace) put_replace(c, apx, apy, col);
                 else              put(c, apx, apy, col, pmod);
@@ -850,6 +2079,7 @@ typedef struct {
     int16_t  v[8];                 /* xa,ya,xb,yb,xc,yc,xd,yd */
 } icmd;
 
+#ifndef __3DS__
 #define ICMD_MAX 4096
 static icmd  icap[2][ICMD_MAX];
 static int   icap_n[2];
@@ -992,6 +2222,13 @@ void vdp1_build_interp(saturn *s, int num, int den)
     }
     s->vdp1_interp_ready = 1;
 }
+#else
+void vdp1_build_interp(saturn *s, int num, int den)
+{
+    (void)num; (void)den;
+    if (s) s->vdp1_interp_ready = 0;
+}
+#endif
 
 /* Execute the command list. Called when the game writes PTMR. */
 void vdp1_execute(saturn *s)
@@ -1015,8 +2252,10 @@ void vdp1_execute(saturn *s)
                   (long long)s->frames <= dump_at + 1;
     }
 
+#ifndef __3DS__
     if (interp_on < 0) interp_on = getenv("SATURN_INTERP") != NULL;
     if (interp_on && !s->vdp1_interp_pass) { icap_cur ^= 1; icap_n[icap_cur] = 0; }
+#endif
 
     if (async) {
         c = async_v1.c;
@@ -1212,6 +2451,7 @@ void vdp1_execute(saturn *s)
             }
         }
 
+#ifndef __3DS__
         if (interp_on && !s->vdp1_interp_pass && !skip &&
             icap_n[icap_cur] < ICMD_MAX && cmd <= 7u) {
             icmd *e = &icap[icap_cur][icap_n[icap_cur]++];
@@ -1222,6 +2462,7 @@ void vdp1_execute(saturn *s)
             e->v[4] = (int16_t)xc_; e->v[5] = (int16_t)yc_;
             e->v[6] = (int16_t)xd;  e->v[7] = (int16_t)yd;
         }
+#endif
 
         c.commands++;
         c.typecnt[cmd]++;
@@ -1284,6 +2525,7 @@ void vdp1_execute(saturn *s)
     s->vdp1_commands += c.commands;
     s->vdp1_pixels   += c.pixels;
     s->vdp1_lists++;
+#ifndef __3DS__
     if (interp_on && !s->vdp1_interp_pass) {
         icap_report(s);
         /* Build the midpoint between the list just drawn and the one before
@@ -1328,6 +2570,7 @@ void vdp1_execute(saturn *s)
             fflush(stdout);
         }
     }
+#endif
 
     /* SATURN_V1HIST=N: once every N command lists, print how many commands of
      * each type the list contained and how many pixels they produced. One long
@@ -1372,6 +2615,9 @@ void vdp1_execute(saturn *s)
  * framebuffer swap when PTMR=2. */
 void vdp1_begin_frame(saturn *s)
 {
+#ifdef __3DS__
+    if (g_vdp1_3ds_async_busy) vdp1_3ds_async_wait(s);
+#endif
     /* SATURN_FBLOG: when the list is DRAWN, on the same clock as [fbdec] and
      * [fbswap]. Erase, draw and swap only produce a picture in that order --
      * an erase that lands after the draw wipes the frame before it is ever
@@ -1407,6 +2653,9 @@ void vdp1_tick(saturn *s, uint32_t cycles)
  * clearing VRAM or either framebuffer. */
 void vdp1_soft_reset(saturn *s)
 {
+#ifdef __3DS__
+    if (g_vdp1_3ds_async_busy) vdp1_3ds_async_wait(s);
+#endif
     memset(s->vdp1_reg, 0, sizeof s->vdp1_reg);
     s->vdp1_copr = s->vdp1_lopr = 0;
     s->vdp1_cef = s->vdp1_bef = 0;
@@ -1427,6 +2676,7 @@ void vdp1_soft_reset(saturn *s)
     if (async_v1.s == s) async_v1.active = 0;
     if (gpu_v1.s == s && gpu_v1.sink.reset)
         gpu_v1.sink.reset(gpu_v1.sink.userdata);
+    vdp1_bump_disp_epoch();
 }
 
 /* Ymir vdp.cpp VDP1SwapFramebuffer. LOPR/BEF are the previous frame's COPR/CEF
@@ -1434,6 +2684,9 @@ void vdp1_soft_reset(saturn *s)
  * EWDR write mid-frame only takes effect from the next swap. */
 void vdp1_swap(saturn *s)
 {
+#ifdef __3DS__
+    if (g_vdp1_3ds_async_busy) vdp1_3ds_async_wait(s);
+#endif
     s->vdp1_lopr = s->vdp1_copr;
     s->vdp1_bef  = s->vdp1_cef;
     s->vdp1_cef  = 0;
@@ -1445,6 +2698,7 @@ void vdp1_swap(saturn *s)
     s->vdp1_ew_x3  = (uint16_t)(((s->vdp1_reg[5] >> 9) & 0x7Fu) << 3);
 
     s->fb_draw ^= 1;
+    vdp1_bump_disp_epoch();
     /* SATURN_FBLOG: swaps against draws. A game that renders at 30fps draws a
      * list every OTHER field, so swapping every field displays an erased
      * buffer half the time -- which is exactly what manual swap mode exists to
@@ -1464,30 +2718,56 @@ void vdp1_swap(saturn *s)
      * between the flip and the draw, or it wipes the list it just drew. */
 }
 
+static void vdp1_erase_buf(uint8_t *fb, uint8_t *mesh, uint16_t ew,
+                           uint32_t x1, uint32_t y1, uint32_t x3, uint32_t y3)
+{
+    if (x3 <= x1 || y3 < y1) {
+        memset(fb, 0, VDP1_FB_SZ);
+#ifndef __3DS__
+        if (mesh) memset(mesh, 0, VDP1_FB_SZ);
+#else
+        (void)mesh;
+#endif
+        return;
+    }
+    if (x3 > FB_W) x3 = FB_W;
+    if (y3 > FB_H - 1) y3 = FB_H - 1;
+
+    uint32_t span_bytes = (x3 - x1) * 2u;
+    for (uint32_t y = y1; y <= y3; y++) {
+        uint32_t off = (y * FB_W + x1) * 2u;
+        if (ew == 0) {
+            memset(fb + off, 0, span_bytes);
+        } else {
+            uint8_t hi = (uint8_t)(ew >> 8), lo = (uint8_t)ew;
+            uint8_t *p = fb + off;
+            for (uint32_t x = x1; x < x3; x++, p += 2) { p[0] = hi; p[1] = lo; }
+        }
+#ifndef __3DS__
+        if (mesh) memset(mesh + off, 0, span_bytes);
+#endif
+    }
+}
+
 /* Ymir vdp_renderer_sw.cpp VDP1DoEraseFramebuffer: fill the erase window with
  * the latched EWDR value, rather than the whole buffer with zero. */
 void vdp1_erase(saturn *s)
 {
-    /* Erase the DISPLAY buffer, not the draw buffer -- Ymir
-     * VDP1DoEraseFramebuffer uses `VDP1GetDisplayFBIndex()`, i.e. the frame
-     * that has just been shown and which becomes the next draw target after
-     * the following swap.
-     *
-     * We erased `fb_draw`, and in MANUAL mode (FCM=1) that is fatal: the game
-     * requests erase and swap in SEPARATE fields, so the cadence measured in
-     * NiGHTS gameplay is
-     *     swap -> fb_draw=0, game draws into fb0
-     *     erase            <- cleared fb0, the frame just drawn
-     *     swap -> fb_draw=1, ...
-     * Every frame was wiped before the swap could present it, which is why the
-     * sprite layer read as empty in-stage while VDP1 was rasterising millions
-     * of pixels into a buffer nobody ever saw. Erasing the displayed frame
-     * instead leaves the pending one intact and still has the next draw target
-     * clear in time. */
-    uint8_t *fb = s->vdp1_fb[s->fb_draw ^ 1];
+#ifdef __3DS__
+    if (g_vdp1_3ds_async_busy) vdp1_3ds_async_wait(s);
+#endif
     uint32_t x1 = s->vdp1_ew_x1, x3 = s->vdp1_ew_x3;
     uint32_t y1 = s->vdp1_ew_y1, y3 = s->vdp1_ew_y3;
-    uint32_t x, y;
+#ifdef __3DS__
+    /* Zero-copy detach when erasing the full visible screen; copy-on-write only
+     * for partial sub-rect erases so pixels outside the window stay intact. */
+    if ((x3 <= x1 || y3 < y1) || (x1 == 0u && y1 == 0u && x3 >= 320u && y3 >= 223u))
+        vdp1_3ds_detach_for_erase(s->fb_draw ^ 1);
+    else
+        vdp1_3ds_ensure_writable(s->fb_draw ^ 1);
+#endif
+    uint8_t *fb = VDP1_FB_PTR(s, s->fb_draw ^ 1);
+    vdp1_bump_disp_epoch();
 
     { static int lg = -1; static unsigned long long n;
       if (lg < 0) lg = getenv("SATURN_FBLOG") ? 1 : 0;
@@ -1496,6 +2776,7 @@ void vdp1_erase(saturn *s)
                  n, s->fb_draw ^ 1, s->vdp1_ew_val, x1, y1, x3, y3,
                  (unsigned long long)s->clk); }
 
+#ifndef __3DS__
     if (vdp1_gpu_is_bound(s)) {
         saturn_vk_vdp1_op op;
         memset(&op, 0, sizeof op);
@@ -1513,34 +2794,288 @@ void vdp1_erase(saturn *s)
         }
         if (gpu_v1.sink.enqueue(gpu_v1.sink.userdata, &op)) return;
     }
+#endif
 
-    /* Nothing latched yet (before the first swap): a full clear is what the
-     * machine looks like out of reset. */
-    uint8_t *mesh = s->vdp1_meshfb[s->fb_draw ^ 1];
-    if (x3 <= x1 || y3 < y1) {
-        memset(fb, 0, VDP1_FB_SZ);
-        memset(mesh, 0, VDP1_FB_SZ);
-        return;
+    vdp1_erase_buf(fb, s->vdp1_meshfb[s->fb_draw ^ 1], s->vdp1_ew_val, x1, y1, x3, y3);
+}
+
+#ifdef __3DS__
+void vdp1_3ds_set_async_worker(void *ctx, vdp1_3ds_cb_fn kick, vdp1_3ds_cb_fn wait,
+                               uint8_t *vram_snap_512k)
+{
+    g_vdp1_3ds_ctx       = ctx;
+    g_vdp1_3ds_kick      = kick;
+    g_vdp1_3ds_wait      = wait;
+    g_vdp1_vram_snap_3ds = vram_snap_512k;
+    g_vdp1_3ds_async_done = 0;
+    g_vdp1_3ds_async_busy = 0;
+    vdp1_mark_vram_dirty_all();
+}
+
+void vdp1_3ds_async_set_enabled(int en)
+{
+    g_vdp1_3ds_async_en = (en && g_vdp1_3ds_kick && g_vdp1_3ds_wait && g_vdp1_vram_snap_3ds) ? 1 : 0;
+    if (g_vdp1_3ds_async_en) vdp1_mark_vram_dirty_all();
+}
+
+int vdp1_3ds_try_kick_field_change(saturn *s, int do_erase, int do_swap, int do_draw)
+{
+    if (!g_vdp1_3ds_async_en || (!do_erase && !do_draw))
+        return 0;
+    if (g_vdp1_3ds_async_busy)
+        vdp1_3ds_async_wait(s);
+    if (async_v1.active && async_v1.s == s)
+        async_v1.active = 0;
+
+    memset(&g_vdp1_job, 0, sizeof(g_vdp1_job));
+    g_vdp1_job.do_erase = do_erase;
+    if (do_erase) {
+        g_vdp1_job.ew_val = s->vdp1_ew_val;
+        g_vdp1_job.ew_x1  = s->vdp1_ew_x1;
+        g_vdp1_job.ew_y1  = s->vdp1_ew_y1;
+        g_vdp1_job.ew_x3  = s->vdp1_ew_x3;
+        g_vdp1_job.ew_y3  = s->vdp1_ew_y3;
+        if ((g_vdp1_job.ew_x3 <= g_vdp1_job.ew_x1 || g_vdp1_job.ew_y3 < g_vdp1_job.ew_y1) ||
+            (g_vdp1_job.ew_x1 == 0u && g_vdp1_job.ew_y1 == 0u &&
+             g_vdp1_job.ew_x3 >= 320u && g_vdp1_job.ew_y3 >= 223u))
+            vdp1_3ds_detach_for_erase(s->fb_draw ^ 1);
+        else
+            vdp1_3ds_ensure_writable(s->fb_draw ^ 1);
+        g_vdp1_job.erase_fb = VDP1_FB_PTR(s, s->fb_draw ^ 1);
+        vdp1_bump_disp_epoch();
     }
-    if (x3 > FB_W) x3 = FB_W;
-    if (y3 > FB_H - 1) y3 = FB_H - 1;
 
-    for (y = y1; y <= y3; y++) {
-        uint32_t row = y * FB_W;
-        for (x = x1; x < x3; x++) {
-            uint32_t o = ((row + x) * 2u) & (VDP1_FB_SZ - 2u);
-            fb[o]     = (uint8_t)(s->vdp1_ew_val >> 8);
-            fb[o + 1] = (uint8_t)s->vdp1_ew_val;
-            mesh[o] = mesh[o + 1] = 0;
+    if (do_swap)
+        vdp1_swap(s);
+
+    g_vdp1_job.do_draw = do_draw;
+    if (do_draw) {
+        vdp1_3ds_ensure_writable(s->fb_draw & 1);
+        g_vdp1_job.draw_fb    = VDP1_FB_PTR(s, s->fb_draw & 1);
+        g_vdp1_job.local_x    = s->vdp1_local_x;
+        g_vdp1_job.local_y    = s->vdp1_local_y;
+        g_vdp1_job.draw_flags = draw_flags(s);
+
+        /* Copy only dirty 4 KB VDP1 VRAM pages (typically 1 page = 4 KB!) into
+         * snap->vdp1_vram so Core 2 can immediately update s->vdp1_vram without
+         * ever waiting on Core 3! */
+        uint64_t d0 = g_vdp1_vram_dirty_4k[0];
+        uint64_t d1 = g_vdp1_vram_dirty_4k[1];
+        g_vdp1_vram_dirty_4k[0] = 0ULL;
+        g_vdp1_vram_dirty_4k[1] = 0ULL;
+        if (d0 == ~0ULL && d1 == ~0ULL) {
+            memcpy(g_vdp1_vram_snap_3ds, s->vdp1_vram, VDP1_VRAM_SZ);
+        } else {
+            while (d0) {
+                unsigned pg = (unsigned)__builtin_ctzll(d0);
+                d0 &= d0 - 1ULL;
+                size_t off = (size_t)pg << 12;
+                memcpy(g_vdp1_vram_snap_3ds + off, s->vdp1_vram + off, 4096u);
+            }
+            while (d1) {
+                unsigned pg = 64u + (unsigned)__builtin_ctzll(d1);
+                d1 &= d1 - 1ULL;
+                size_t off = (size_t)pg << 12;
+                memcpy(g_vdp1_vram_snap_3ds + off, s->vdp1_vram + off, 4096u);
+            }
+        }
+        s->vdp1_copr = 0;
+        s->vdp1_cef  = 0;
+    }
+
+    g_vdp1_3ds_async_done = 0;
+    g_vdp1_3ds_async_busy = 1;
+    __sync_synchronize();
+    g_vdp1_3ds_kick(g_vdp1_3ds_ctx);
+    return 1;
+}
+
+void vdp1_3ds_async_run_job(void)
+{
+    vdp1_3ds_job *j = &g_vdp1_job;
+    if (j->do_erase) {
+        vdp1_erase_buf(j->erase_fb, NULL, j->ew_val, j->ew_x1, j->ew_y1, j->ew_x3, j->ew_y3);
+    }
+    if (j->do_draw) {
+        vctx c;
+        memset(&c, 0, sizeof(c));
+        c.s          = NULL;
+        c.vram       = g_vdp1_vram_snap_3ds;
+        c.fb         = j->draw_fb;
+        c.meshfb     = NULL;
+        c.sys_x1     = FB_W - 1;
+        c.sys_y1     = FB_H - 1;
+        c.local_x    = j->local_x;
+        c.local_y    = j->local_y;
+        c.usr_x1     = FB_W - 1;
+        c.usr_y1     = FB_H - 1;
+        c.draw_flags = j->draw_flags;
+
+        const uint8_t *vram = c.vram;
+        uint32_t addr = 0u, ret_addr = 0xFFFFFFFFu;
+        int guard = 0, hit_end = 0;
+        for (; guard < 8192; guard++) {
+            uint16_t ctrl = vram16_p(vram, addr + CMDCTRL);
+            j->res_copr = addr;
+            if (ctrl & 0x8000u) {
+                j->res_cef = 1u;
+                hit_end = 1;
+                break;
+            }
+            int skip = (ctrl & 0x4000u) != 0;
+            unsigned cmd  = ctrl & 0x000Fu;
+            unsigned jump = (ctrl >> 12) & 7u;
+            uint16_t pmod = vram16_p(vram, addr + CMDPMOD);
+            uint16_t colr = vram16_p(vram, addr + CMDCOLR);
+            uint32_t srca = (uint32_t)vram16_p(vram, addr + CMDSRCA) * 8u;
+            uint16_t size = vram16_p(vram, addr + CMDSIZE);
+            uint32_t grda = vram16_p(vram, addr + CMDGRDA);
+            uint16_t link = vram16_p(vram, addr + CMDLINK);
+            int32_t xa = coord(vram16_p(vram, addr + CMDXA)), ya = coord(vram16_p(vram, addr + CMDYA));
+            int32_t xb = coord(vram16_p(vram, addr + CMDXB)), yb = coord(vram16_p(vram, addr + CMDYB));
+            int32_t xc_= coord(vram16_p(vram, addr + CMDXC)), yc_= coord(vram16_p(vram, addr + CMDYC));
+            int32_t xd = coord(vram16_p(vram, addr + CMDXD)), yd = coord(vram16_p(vram, addr + CMDYD));
+            uint32_t tw = (uint32_t)((size >> 8) & 0x3Fu) * 8u;
+            uint32_t th = (uint32_t)(size & 0xFFu);
+            int32_t lx = c.local_x, ly = c.local_y;
+
+            if (!skip) {
+                switch (cmd) {
+                case 0x0: {
+                    int32_t x0 = lx + xa, y0 = ly + ya;
+                    int32_t x1 = x0 + (int32_t)tw - 1, y1 = y0 + (int32_t)th - 1;
+                    if (tw && th)
+                        quad(&c, x0, y0, x1, y0, x1, y1, x0, y1,
+                             srca, tw, th, colr, pmod, grda, 0, 1, (ctrl >> 4) & 3u);
+                    break;
+                }
+                case 0x1: {
+                    uint32_t zph = (ctrl >> 8) & 3u, zpv = (ctrl >> 10) & 3u;
+                    int32_t qxa = xa, qya = ya, qxb = xa, qyb = ya;
+                    int32_t qxc = xa, qyc = ya, qxd = xa, qyd = ya;
+                    if      (zph == 0) { qxb = xc_; qxc = xc_; }
+                    else if (zph == 1) { qxb += xb; qxc += xb; }
+                    else if (zph == 2) { qxa -= xb >> 1; qxb += (xb + 1) >> 1;
+                                         qxc += (xb + 1) >> 1; qxd -= xb >> 1; }
+                    else               { qxa -= xb; qxd -= xb; }
+                    if      (zpv == 0) { qyc = yc_; qyd = yc_; }
+                    else if (zpv == 1) { qyc += yb; qyd += yb; }
+                    else if (zpv == 2) { qya -= yb >> 1; qyb -= yb >> 1;
+                                         qyc += (yb + 1) >> 1; qyd += (yb + 1) >> 1; }
+                    else               { qya -= yb; qyb -= yb; }
+                    if (tw && th)
+                        quad(&c, lx + qxa, ly + qya, lx + qxb, ly + qyb,
+                             lx + qxc, ly + qyc, lx + qxd, ly + qyd,
+                             srca, tw, th, colr, pmod, grda, 0, 1, (ctrl >> 4) & 3u);
+                    break;
+                }
+                case 0x2:
+                case 0x3:
+                    if (tw && th)
+                        quad(&c, lx + xa, ly + ya, lx + xb, ly + yb,
+                             lx + xc_, ly + yc_, lx + xd, ly + yd,
+                             srca, tw, th, colr, pmod, grda, 0, 1, (ctrl >> 4) & 3u);
+                    break;
+                case 0x4:
+                    quad(&c, lx + xa, ly + ya, lx + xb, ly + yb,
+                         lx + xc_, ly + yc_, lx + xd, ly + yd,
+                         0, 0, 0, colr, pmod, grda, colr, 0, 0);
+                    break;
+                case 0x5:
+                case 0x7:
+                case 0x6: {
+                    int32_t px[4] = { lx + xa, lx + xb, lx + xc_, lx + xd };
+                    int32_t py[4] = { ly + ya, ly + yb, ly + yc_, ly + yd };
+                    int edges = (cmd == 0x6) ? 1 : 4;
+                    for (int e = 0; e < edges; e++) {
+                        int32_t x0 = px[e], y0 = py[e];
+                        int32_t x1 = px[(e + 1) & 3], y1 = py[(e + 1) & 3];
+                        int32_t dx = abs(x1 - x0), dy = abs(y1 - y0);
+                        int32_t n = dx > dy ? dx : dy;
+                        if (n <= 0) n = 1;
+                        if (n > 4096) n = 4096;
+                        for (int32_t t = 0; t <= n; t++)
+                            put(&c, x0 + (x1 - x0) * t / n, y0 + (y1 - y0) * t / n, colr, pmod);
+                    }
+                    break;
+                }
+                case 0xB:
+                case 0x8:
+                    c.usr_x0 = xa; c.usr_y0 = ya; c.usr_x1 = xc_; c.usr_y1 = yc_;
+                    break;
+                case 0x9:
+                    c.sys_x1 = xc_ ? xc_ : FB_W - 1;
+                    c.sys_y1 = yc_ ? yc_ : FB_H - 1;
+                    break;
+                case 0xA:
+                    c.local_x = xa; c.local_y = ya;
+                    break;
+                default:
+                    break;
+                }
+            }
+            c.commands++;
+            switch (jump & 3u) {
+            case 0: addr += 0x20u; break;
+            case 1: addr = (uint32_t)link * 8u; break;
+            case 2:
+                if (ret_addr == 0xFFFFFFFFu) ret_addr = addr + 0x20u;
+                addr = (uint32_t)link * 8u;
+                break;
+            default:
+                if (ret_addr != 0xFFFFFFFFu) { addr = ret_addr; ret_addr = 0xFFFFFFFFu; }
+                else                          addr += 0x20u;
+                break;
+            }
+            addr &= (VDP1_VRAM_SZ - 1u);
+        }
+        j->res_commands = c.commands;
+        j->res_pixels   = c.pixels;
+        j->res_hit_end  = (uint8_t)hit_end;
+        j->res_local_x  = c.local_x;
+        j->res_local_y  = c.local_y;
+    }
+    __sync_synchronize();
+    g_vdp1_3ds_async_done = 1;
+}
+
+void vdp1_3ds_async_wait(saturn *s)
+{
+    if (!g_vdp1_3ds_async_busy) return;
+    g_vdp1_3ds_wait(g_vdp1_3ds_ctx);
+    __sync_synchronize();
+    g_vdp1_3ds_async_busy = 0;
+    g_vdp1_3ds_async_done = 0;
+    if (g_vdp1_job.do_draw && s) {
+        s->vdp1_copr     = g_vdp1_job.res_copr;
+        s->vdp1_cef      = g_vdp1_job.res_cef;
+        s->vdp1_local_x  = g_vdp1_job.res_local_x;
+        s->vdp1_local_y  = g_vdp1_job.res_local_y;
+        s->vdp1_commands += g_vdp1_job.res_commands;
+        s->vdp1_pixels   += g_vdp1_job.res_pixels;
+        s->vdp1_lists++;
+        if (g_vdp1_job.res_hit_end) {
+            scu_raise(s, 13);
+            scu_dma_trigger(s, 6);
         }
     }
 }
+
+void vdp1_3ds_async_poll(saturn *s)
+{
+    if (g_vdp1_3ds_async_busy && g_vdp1_3ds_async_done)
+        vdp1_3ds_async_wait(s);
+}
+#endif
 
 /* The VDP1 register window, per Ymir vdp1_regs.hpp VDP1Regs::Read/Write.
  * Offsets are masked with 0x7FFFF -- the block does NOT mirror every 32 bytes
  * the way ours used to -- and only EDSR/LOPR/COPR/MODR are readable. */
 uint16_t vdp1_read_reg(saturn *s, uint32_t off)
 {
+#ifdef __3DS__
+    if (__builtin_expect(g_vdp1_3ds_async_done, 0)) vdp1_3ds_async_poll(s);
+#endif
     switch (off & 0x7FFFEu) {
     case 0x10:      /* EDSR: bit 0 BEF, bit 1 CEF */
         return (uint16_t)((s->vdp1_bef ? 1u : 0u) | (s->vdp1_cef ? 2u : 0u));
@@ -1567,10 +3102,12 @@ void vdp1_write_reg(saturn *s, uint32_t off, uint16_t v)
 {
     off &= 0x7FFFEu;
     if (off > 0x0Cu) return;            /* the status registers are read-only */
+#ifndef __3DS__
     if (getenv("SATURN_V1REGLOG"))
         printf("[v1reg] f%llu clk=%llu off=%02X val=%04X pc=%08X\n",
                (unsigned long long)s->frames, (unsigned long long)s->clk,
                (unsigned)off, v, s->cur ? s->cur->pc : s->master.pc);
+#endif
     s->vdp1_reg[off >> 1] = v;
 
     switch (off) {

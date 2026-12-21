@@ -13,6 +13,7 @@
  */
 #include <stdlib.h>
 #include "saturn.h"
+#include "sh2_aot.h"
 #include "sh2_cache.h"
 #include "../../external/sh2-recomp-core/common/sh2_isa.h"
 #include <string.h>
@@ -220,7 +221,9 @@ static struct {
  * instead of a memset plus a format-template walk. */
 typedef struct { sh2_insn i; uint8_t valid, bad, fix; } dslot;
 static dslot dcache[65536];
+#ifndef __3DS__
 static uint32_t ophist[65536];
+#endif
 
 static const sh2_insn *decode_cached(uint16_t op, uint32_t pc, sh2_insn *out)
 {
@@ -455,11 +458,19 @@ static inline uint8_t *fast_write_ptr(sh2 *c, uint32_t a, uint32_t size)
         s->prot_hi && b >= s->prot_lo && b < s->prot_hi) return NULL;
     if (b >= 0x06000000u) {
         o = (b - 0x06000000u) & (WRAM_H_SIZE - 1u);
-        return o + size <= WRAM_H_SIZE ? &s->wram_h[o] : NULL;
+        if (o + size <= WRAM_H_SIZE) {
+            sh2_aot_invalidate_wram_h(s, o, size);
+            return &s->wram_h[o];
+        }
+        return NULL;
     }
     if (b >= 0x00200000u && b < 0x00300000u) {
         o = (b - 0x00200000u) & (WRAM_L_SIZE - 1u);
-        return o + size <= WRAM_L_SIZE ? &s->wram_l[o] : NULL;
+        if (o + size <= WRAM_L_SIZE) {
+            sh2_aot_invalidate_wram_l(s, o, size);
+            return &s->wram_l[o];
+        }
+        return NULL;
     }
     return NULL;
 }
@@ -1821,6 +1832,7 @@ uint64_t sh2_run(sh2 *c, uint64_t n)
     uint64_t done = 0;
     uint64_t target;
     int fastable, fold_waits;
+#ifndef __3DS__
     static int op_on = -1;
     static int movwtrace_on = -1;
 
@@ -1831,6 +1843,10 @@ uint64_t sh2_run(sh2 *c, uint64_t n)
      * so the disabled trace still throttled the runtime to a few FPS. */
     if (movwtrace_on < 0)
         movwtrace_on = getenv("SATURN_MOVWTRACE") != NULL;
+#else
+    const int op_on = 0; (void)op_on;
+    const int movwtrace_on = 0; (void)movwtrace_on;
+#endif
     if (slave_reset_trace < 0)
         slave_reset_trace = getenv("SATURN_SLAVERESET") != NULL;
     if (slave_bios_trace < 0)
@@ -1970,6 +1986,8 @@ uint64_t sh2_run(sh2 *c, uint64_t n)
             }
             if (may_fast) {
                 uint32_t pc = c->pc;
+                if (cov_armed <= 0 && !dbg.rings && sh2_aot_try_run(c, target, &done))
+                    continue;
                 uint16_t op = ifetch(s, c, pc);
                 int handled;
                 uint16_t hi4 = (uint16_t)(op >> 12);
@@ -2187,7 +2205,9 @@ uint64_t sh2_run(sh2 *c, uint64_t n)
                  * go to sh2_step, which owns delay-slot sequencing. */
                 {
                     sh2_insn mi;
+#ifndef __3DS__
                     if (op_on) ophist[op]++;
+#endif
                     int okpc = (pc < 0x00080000u) ||
                                (pc >= 0x06000000u && pc < 0x08000000u) ||
                                (pc >= 0x00200000u && pc < 0x00300000u) ||
@@ -2217,6 +2237,9 @@ slow:   {
 
 void sh2_report_ophist(FILE *f)
 {
+#ifdef __3DS__
+    (void)f;
+#else
     unsigned rank;
     if (!f) f = stderr;
     fprintf(f, "[ophist] slow opcodes:");
@@ -2236,4 +2259,5 @@ void sh2_report_ophist(FILE *f)
     }
     fputc('\n', f);
     memset(ophist, 0, sizeof ophist);
+#endif
 }

@@ -11,7 +11,7 @@ if (-not (Test-Path -LiteralPath $root -PathType Container)) {
 }
 
 $forbiddenTop = @(
-    '.claude', 'bios', 'discs', 'out', 'shots', 'CodexLite',
+    '.claude', 'bios', 'discs', 'rom', 'out', 'shots', 'CodexLite',
     'CodexLite.Smoke'
 )
 foreach ($name in $forbiddenTop) {
@@ -22,7 +22,7 @@ foreach ($name in $forbiddenTop) {
 
 $forbiddenExact = @(
     'duckram.bin', 'smpc.bin', 'gmon.out', 'HANDOFF.md',
-    'external/openai-codex'
+    'external/openai-codex', 'runner/settings.ini'
 )
 foreach ($name in $forbiddenExact) {
     if (Test-Path -LiteralPath (Join-Path $root $name)) {
@@ -40,7 +40,8 @@ $allowedPng = @(
 )
 $forbiddenExtensions = @(
     '.bin', '.cue', '.iso', '.chd', '.raw', '.wav', '.exe', '.dll',
-    '.o', '.obj', '.pdb', '.state', '.dmp', '.zip', '.7z'
+    '.o', '.obj', '.pdb', '.state', '.sav', '.dmp', '.log',
+    '.3dsx', '.elf', '.smdh', '.cia', '.zip', '.7z'
 )
 
 Get-ChildItem -LiteralPath $root -Recurse -Force -File | ForEach-Object {

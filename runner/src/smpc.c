@@ -153,6 +153,12 @@ static void intback_status(saturn *s)
     /* Bit 6 is RESD, the reset-disable latch. Ymir starts it set and updates
      * it on RESENAB/RESDISA. Dropping this bit made the real IPL observe a
      * different machine state from the reference during its disc handoff. */
+#ifdef __3DS__
+    ow(s,  0, (uint8_t)((s->smpc_ste ? 0x80 : 0x00) |
+                        (s->smpc_resd ? 0x40 : 0x00)));
+    ow(s, 1, bcd(19));
+    ow(s, 2, bcd(98));
+#else
     ow(s,  0, (uint8_t)(getenv("SATURN_OREG0")
                         ? strtoul(getenv("SATURN_OREG0"), NULL, 0)
                         : ((s->smpc_ste ? 0x80 : 0x00) |
@@ -166,6 +172,7 @@ static void intback_status(saturn *s)
         ow(s, 1, bcd(yy / 100));
         ow(s, 2, bcd(yy % 100));
     }
+#endif
     ow(s,  3, 0x08);                 /* day of week / month                  */
     ow(s,  4, bcd(18));              /* day                                  */
     ow(s,  5, bcd(2));               /* hour                                 */
@@ -223,6 +230,7 @@ static void pad_now(saturn *s, uint8_t *lo, uint8_t *hi)
      * SATURN_PAD.  Throttle host I/O to roughly once per video field; the
      * title polls PDR many times per field and opening a file on every read
      * would turn a test facility into a performance bug. */
+#ifndef __3DS__
     {
         const char *path = getenv("SATURN_PADFILE");
         if (path && *path) {
@@ -280,6 +288,12 @@ static void pad_now(saturn *s, uint8_t *lo, uint8_t *hi)
         trace_r = s->pad1_r;
         trace_valid = 1;
     }
+#else
+    (void)trace_lo; (void)trace_hi; (void)trace_x; (void)trace_y;
+    (void)trace_l; (void)trace_r; (void)trace_valid;
+    (void)live_lo; (void)live_hi; (void)live_read_cycle;
+    (void)live_until; (void)live_serial;
+#endif
 }
 
 /* Build the device ID plus data bytes exactly as an INTBACK direct peripheral
@@ -357,6 +371,7 @@ void smpc_ireg0_write(saturn *s, uint8_t v)
 
 static void smpc_execute_command(saturn *s, uint8_t cmd)
 {
+#ifndef __3DS__
     if (getenv("SATURN_SMPC_CMDS") && cmd != CMD_INTBACK)
         printf("[smpc-cmd] cmd=%02X pc=%08X pr=%08X cy=%llu\n",
                cmd, s->master.pc, s->master.pr,
@@ -374,6 +389,7 @@ static void smpc_execute_command(saturn *s, uint8_t cmd)
                bus_r32(s, 0x06000690u), bus_r32(s, 0x06000694u),
                bus_r32(s, 0x06000698u), bus_r32(s, 0x0600069Cu));
     }
+#endif
     /* Log first sighting so the command mix a title needs is visible. */
     {
         int seen = 0;
@@ -634,6 +650,8 @@ void smpc_tick(saturn *s)
     memset(s->vdp2_reg, 0, sizeof s->vdp2_reg);
     s->vdp2_reg[0x04 >> 1] = pal;
     s->vdp2_vram_epoch++;
+    vdp2_mark_dirty_all();
+    vdp1_mark_vram_dirty_all();
     s->cram_epoch++;
 
     /* SCU soft reset preserves DMA/timer registers but resets the interrupt

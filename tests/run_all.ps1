@@ -77,7 +77,7 @@ if (Test-Path 'tests/sound_bus_timing.exe') {
 } else { Write-Host 'sound_bus_timing.exe not built - run build.ps1'; $skip++ }
 
 Section 'Shared runtime settings and native in-game controls'
-foreach ($test in @('runtime_settings','game_overlay','window_audio')) {
+foreach ($test in @('runtime_settings','game_overlay','window_audio','controller_map','savestate')) {
     if (Test-Path "tests/$test.exe") {
         & "tests/$test.exe" | Write-Host
         if ($LASTEXITCODE -eq 0) { $pass++ } else { $fail++ }

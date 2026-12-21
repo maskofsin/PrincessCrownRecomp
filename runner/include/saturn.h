@@ -166,6 +166,7 @@ typedef struct {
      * every opcode; metadata is still validated before every use. */
     uint32_t if_cache_base;
     uint8_t  if_cache_way;
+    uint8_t  idle_folded;     /* fits alignment padding; set on pure spin-wait fold */
     uint16_t frc;             /* free-running counter                        */
     uint32_t frt_pre;         /* prescaler remainder, in machine cycles      */
 
@@ -370,6 +371,7 @@ struct saturn {
     uint8_t   scsp_timer_reload[3];
     uint64_t  scsp_sample_ctr;
     uint8_t  bup[BUP_SIZE];
+    uint8_t  bup_dirty;               /* set on any guest write to internal Backup RAM */
 
     uint16_t vdp1_reg[16];       /* 0x05D00000, word-addressed  */
     uint16_t vdp2_reg[256];      /* 0x05F80000, word-addressed  */
@@ -668,7 +670,36 @@ struct saturn {
     uint16_t   scu_t1_reload;
     uint8_t    scu_t1_mode;      /* T1MD bit 8: 1 = only on the T0 line */
     uint8_t    scu_timer_enable; /* T1MD bit 0 */
+
+    /* AOT static recompilation SMC chunk states (256-byte granularity) and stats */
+    uint8_t    aot_wram_h_state[WRAM_H_SIZE >> 8];
+    uint8_t    aot_wram_l_state[WRAM_L_SIZE >> 8];
+    uint64_t   aot_retired;
+    uint64_t   aot_game_interp;
+    uint64_t   aot_miss_uncompiled;
+    uint64_t   aot_miss_dirty;
 };
+
+/* VDP1 private async command-walk snapshot (no raw host pointers). */
+typedef struct vdp1_async_snap {
+    int      active;
+    uint32_t addr, ret_addr;
+    int      guard;
+    uint64_t wait;
+    int32_t  local_x, local_y;
+    int32_t  sys_x1, sys_y1;
+    int32_t  usr_x0, usr_y0, usr_x1, usr_y1;
+    uint32_t commands, pixels;
+    uint32_t typecnt[16], skipcnt;
+    uint32_t typepix[16];
+    uint32_t cur_addr;
+    uint16_t cur_ctrl, cur_pmod, cur_colr;
+    uint32_t cur_srca;
+    uint32_t draw_flags;
+} vdp1_async_snap;
+
+void vdp1_state_save(const saturn *s, vdp1_async_snap *out);
+void vdp1_state_load(saturn *s, const vdp1_async_snap *in);
 
 /* ------------------------------------------------------------------ bus */
 
@@ -704,9 +735,50 @@ int      bios_hle_is_trap(saturn *s, uint32_t pc);
 int      bios_hle_call(saturn *s, uint32_t pc, uint32_t *r);
 
 /* VDP1 command list execution (runner/src/vdp1.c). */
+extern uint32_t g_vdp1_disp_epoch;      /* bumped whenever display FB changes (swap/erase/reset) */
+extern uint64_t g_vdp1_vram_dirty_4k[2]; /* 128 x 4KB dirty-page mask for 512KB VDP1 VRAM */
+static inline void vdp1_mark_vram_dirty_4k(uint32_t off)
+{
+    uint32_t pg = (off & (VDP1_VRAM_SZ - 1u)) >> 12;
+    g_vdp1_vram_dirty_4k[pg >> 6] |= (1ULL << (pg & 63u));
+}
+static inline void vdp1_mark_vram_dirty_all(void)
+{
+    g_vdp1_vram_dirty_4k[0] = g_vdp1_vram_dirty_4k[1] = ~0ULL;
+}
+#ifdef __3DS__
+/* Copy-on-erase zero-copy triple buffering for Core 0/1 VDP2 + Core 2/3 VDP1.
+ * Keeps sizeof(saturn) 100% unchanged while eliminating 143 KB/frame FB copies! */
+extern uint8_t *g_vdp1_fb_3ds[2];
+extern uint8_t *g_vdp1_fb_spare_3ds;
+extern uint8_t *g_vdp1_fb_snap_3ds;
+extern const saturn *g_vdp2_snap_ptr_3ds;
+void     vdp1_3ds_init_triple(saturn *s, uint8_t *spare_256k, const saturn *snap_ptr);
+void     vdp1_3ds_detach_for_erase(int bank);
+void     vdp1_3ds_ensure_writable(int bank);
+void     vdp1_3ds_sync_to_struct(saturn *s);
+void     vdp1_3ds_sync_from_struct(saturn *s);
+
+/* Dedicated Core 3 async VDP1 erase + rasterizer worker (0 extra RAM: reuses snap->vdp1_vram). */
+typedef void (*vdp1_3ds_cb_fn)(void *ctx);
+extern volatile int g_vdp1_3ds_async_done;
+extern int          g_vdp1_3ds_async_busy;
+extern int          g_vdp1_3ds_async_en;
+void     vdp1_3ds_set_async_worker(void *ctx, vdp1_3ds_cb_fn kick, vdp1_3ds_cb_fn wait,
+                                   uint8_t *vram_snap_512k);
+void     vdp1_3ds_async_set_enabled(int en);
+int      vdp1_3ds_try_kick_field_change(saturn *s, int do_erase, int do_swap, int do_draw);
+void     vdp1_3ds_async_run_job(void);
+void     vdp1_3ds_async_poll(saturn *s);
+void     vdp1_3ds_async_wait(saturn *s);
+#define VDP1_FB_PTR(s, idx) (g_vdp1_fb_3ds[(idx) & 1] ? g_vdp1_fb_3ds[(idx) & 1] : (s)->vdp1_fb[(idx) & 1])
+#else
+#define VDP1_FB_PTR(s, idx) ((s)->vdp1_fb[(idx) & 1])
+#endif
 void     vdp1_execute(saturn *s);
 void     vdp1_begin_frame(saturn *s);
 void     vdp1_tick(saturn *s, uint32_t cycles);
+int      vdp1_is_active(const saturn *s);
 void     vdp1_soft_reset(saturn *s);
 void     vdp1_swap(saturn *s);
 void     vdp1_erase(saturn *s);
@@ -719,7 +791,35 @@ void     vdp1_write_reg(saturn *s, uint32_t off, uint16_t v);
 void     debugview_render(saturn *s, uint32_t *out, int W, int H);
 
 /* VDP2 background rendering (runner/src/vdp2.c). */
+extern uint32_t g_vdp2_vram_dirty_mask; /* 32 x 16KB dirty-page mask for 512KB VDP2 VRAM */
+extern uint64_t g_vdp2_dirty_4k[2];     /* 128 x 4KB dirty-page mask for 512KB VDP2 VRAM */
+extern uint64_t g_vdp2_bg_dirty_4k[2];  /* 128 x 4KB dirty mask consumed by vdp2_prepare_frame */
+extern int      g_vdp2_last_fast;       /* 1 if last render used fast scanline-span path */
+extern uint32_t g_vdp2_bg565_hits;      /* count of multi-frame RGB565 BG cache hits */
+static inline void vdp2_mark_dirty_4k(uint32_t off)
+{
+    uint32_t pg = (off & (VDP2_VRAM_SZ - 1u)) >> 12;
+    g_vdp2_dirty_4k[pg >> 6] |= (1ULL << (pg & 63u));
+    g_vdp2_vram_dirty_mask |= 1u << (pg >> 2);
+}
+static inline void vdp2_mark_dirty_all(void)
+{
+    g_vdp2_dirty_4k[0] = g_vdp2_dirty_4k[1] = ~0ULL;
+    g_vdp2_bg_dirty_4k[0] = g_vdp2_bg_dirty_4k[1] = ~0ULL;
+    g_vdp2_vram_dirty_mask = 0xFFFFFFFFu;
+}
+void     vdp2_prepare_frame(saturn *s);
+void     vdp2_finish_frame(void);
 void     vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on);
+void     vdp2_render_rgb565(saturn *s, uint16_t *out_rgb565, int dst_stride, int w, int h, int force_on);
+void     vdp2_render_rgb565_rows(saturn *s, uint16_t *out_rgb565, int dst_stride,
+                                 int w, int h, int force_on, int y0, int y1, int prepared);
+int      vdp2_render_rgb565_worksteal(saturn *s, uint16_t *out_rgb565, int dst_stride,
+                                      int w, int h, int force_on, volatile int *next_y,
+                                      int strip_h, int stop_y);
+int      vdp2_render_rgb565_worksteal_preempt(saturn *s, uint16_t *out_rgb565, int dst_stride,
+                                              int w, int h, int force_on, volatile int *next_y,
+                                              int strip_h, int stop_y, volatile int *preempt);
 void     vdp2_display_size(saturn *s, int *w, int *h);
 
 /* SMPC (runner/src/smpc.c). */
@@ -814,6 +914,10 @@ uint16_t scsp_read  (saturn *s, uint32_t off);
 void     scsp_write (saturn *s, uint32_t off, uint16_t v);
 void     scsp_write8(saturn *s, uint32_t off, uint8_t v);
 void     scsp_render(saturn *s, int16_t *left, int16_t *right);
+#if defined(__3DS__) || defined(SATURN_TEST_3DS_SCSP)
+void     scsp_render_batch_22k(saturn *s, int n_pairs);
+void     scsp_advance_muted(saturn *s, int n_samples);
+#endif
 void     scsp_reset (saturn *s);
 void     sound_init (saturn *s);
 void     sound_run  (saturn *s, uint32_t sh2_cycles);
@@ -821,5 +925,13 @@ void     sound_sync (saturn *s);
 void     sound_set_on(saturn *s, int on);
 void     sound_clock_change_reset(saturn *s);
 uint32_t sound_drain(saturn *s, int16_t *out, uint32_t frames);
+
+#ifdef __3DS__
+/* Runtime performance & profiling controls for the New 3DS / New 2DS LL port. */
+extern int      g_saturn_3ds_prof;      /* 1 = populate prof_master/slave/vdp1/other */
+extern int      g_saturn_3ds_snd_mode;  /* 0=Fast(44k NoDSP), 1=Half(22k NoDSP), 2=Off(HLE), 3=Full */
+extern uint32_t g_saturn_3ds_slice;     /* SH-2 scheduler quantum (default 512) */
+extern uint64_t g_saturn_3ds_prof_cdb;  /* CDB/SDMC ticks separated from prof_other */
+#endif
 
 #endif /* SATURN_H */

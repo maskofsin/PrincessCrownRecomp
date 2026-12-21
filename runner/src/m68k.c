@@ -13,8 +13,395 @@
  *   and the logicals -- that distinction is what ADDX/SUBX chains depend on.
  */
 #include "m68k.h"
+#ifdef SATURN_3DS_FAST
+#include "saturn.h"
+#endif
 #include <stdio.h>
 #include <string.h>
+
+/* Persistent idle-loop folding state across m68k_run() calls.
+ * Invalidated via m68k_notify_ext() whenever external hardware (SH-2/DMA
+ * Sound RAM/SCSP write, SCSP SCIPD bit change, reset, savestate) mutates state. */
+static uint32_t g_m68k_ext_seq = 1u;
+static uint32_t g_m68k_wr_seq;
+static uint32_t g_m68k_scsp_wr;
+static uint32_t g_m68k_io_rd;
+static uint32_t g_m68k_cand_sp;
+static uint32_t g_m68k_cand_cnt_a = 0xFFFFFFFFu;
+static uint32_t g_m68k_cand_cnt_pc;
+static int      g_m68k_cand_cnt_rd;
+
+static m68k    *g_fold_cpu;
+static uint32_t g_fold_ext_seq;
+static int      g_fold_active;
+static uint32_t g_fold_pc;
+static uint32_t g_fold_iter_cyc;
+static uint32_t g_fold_cnt_a = 0xFFFFFFFFu;
+
+static int      g_snap_valid;
+static int      g_m68k_trk_active; /* g_snap_valid || g_m68k_cand_sp != 0 */
+static uint32_t g_snap_ext_seq;
+static uint32_t g_snap_pc, g_snap_br_pc;
+static uint32_t g_snap_wr, g_snap_scsp_wr, g_snap_io_rd;
+static uint16_t g_snap_sr;
+static uint32_t g_snap_d[8], g_snap_a[8];
+static uint64_t g_snap_cyc;
+
+void m68k_notify_ext(m68k *m)
+{
+    (void)m;
+    g_m68k_ext_seq++;
+    if (g_m68k_ext_seq == 0u) g_m68k_ext_seq = 1u;
+    g_fold_active = 0;
+    g_snap_valid = 0;
+    g_m68k_cand_sp = 0u;
+    g_m68k_trk_active = 0;
+    g_m68k_cand_cnt_a = 0xFFFFFFFFu;
+}
+
+#ifdef SATURN_3DS_FAST
+static inline uint16_t sram_r16_fast(const uint8_t *sram, uint32_t a24)
+{
+    uint16_t v;
+    memcpy(&v, sram + (a24 & (SOUND_RAM_SZ - 2u)), 2u);
+    return __builtin_bswap16(v);
+}
+static inline uint32_t sram_r32_fast(const uint8_t *sram, uint32_t a24)
+{
+    uint32_t v;
+    memcpy(&v, sram + (a24 & (SOUND_RAM_SZ - 2u)), 4u);
+    return __builtin_bswap32(v);
+}
+static inline void sram_w16_fast(uint8_t *sram, uint32_t a24, uint16_t v)
+{
+    uint16_t be = __builtin_bswap16(v);
+    memcpy(sram + (a24 & (SOUND_RAM_SZ - 2u)), &be, 2u);
+}
+static inline void sram_w32_fast(uint8_t *sram, uint32_t a24, uint32_t v)
+{
+    uint32_t be = __builtin_bswap32(v);
+    memcpy(sram + (a24 & (SOUND_RAM_SZ - 2u)), &be, 4u);
+}
+
+static __attribute__((noinline)) uint8_t m68k_rd8_slow(m68k *m, uint32_t a)
+{
+    uint32_t a24 = a & 0x00FFFFFFu;
+    if (a24 < 0x100000u) {
+        if (g_snap_valid && g_m68k_cand_cnt_a != 0xFFFFFFFFu &&
+            (a24 & 0x7FFFEu) == g_m68k_cand_cnt_a && m->pc != g_m68k_cand_cnt_pc)
+            g_m68k_cand_cnt_rd = 1;
+        if (m->sys)
+            return ((const saturn *)m->sys)->sound_ram[a24 & (SOUND_RAM_SZ - 1u)];
+        return (m68k_r8)(m, a);
+    }
+    if ((a24 & 0xFFEu) != 0x420u) g_m68k_io_rd++;
+    return (m68k_r8)(m, a);
+}
+static __attribute__((noinline)) uint16_t m68k_rd16_slow(m68k *m, uint32_t a)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (a24 < 0x100000u) {
+        if (g_snap_valid && g_m68k_cand_cnt_a != 0xFFFFFFFFu &&
+            (a24 & 0x7FFFEu) == g_m68k_cand_cnt_a && m->pc != g_m68k_cand_cnt_pc)
+            g_m68k_cand_cnt_rd = 1;
+        if (m->sys)
+            return sram_r16_fast(((const saturn *)m->sys)->sound_ram, a24);
+        return (m68k_r16)(m, a);
+    }
+    if ((a24 & 0xFFEu) != 0x420u) g_m68k_io_rd++;
+    return (m68k_r16)(m, a);
+}
+static __attribute__((noinline)) uint32_t m68k_rd32_slow(m68k *m, uint32_t a)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (a24 < 0x100000u) {
+        if (g_snap_valid && g_m68k_cand_cnt_a != 0xFFFFFFFFu && m->pc != g_m68k_cand_cnt_pc &&
+            ((a24 & 0x7FFFEu) == g_m68k_cand_cnt_a ||
+             (((a24 + 2u) & 0x7FFFEu) == g_m68k_cand_cnt_a)))
+            g_m68k_cand_cnt_rd = 1;
+        if (m->sys) {
+            uint32_t o = a24 & (SOUND_RAM_SZ - 1u);
+            if (o <= SOUND_RAM_SZ - 4u)
+                return sram_r32_fast(((const saturn *)m->sys)->sound_ram, o);
+        }
+        return (m68k_r32)(m, a);
+    }
+    g_m68k_io_rd++;
+    return (m68k_r32)(m, a);
+}
+static __attribute__((noinline)) void m68k_wr8_slow(m68k *m, uint32_t a, uint8_t v)
+{
+    uint32_t a24 = a & 0x00FFFFFFu;
+    if (a24 < 0x100000u) {
+        if (g_m68k_cand_sp != 0u) {
+            if (!(a24 < g_m68k_cand_sp && (g_m68k_cand_sp - a24) <= 64u)) {
+                uint8_t prev = m->sys ? ((const saturn *)m->sys)->sound_ram[a24 & (SOUND_RAM_SZ - 1u)]
+                                      : (m68k_r8)(m, a24);
+                if (prev != v) {
+                    g_m68k_wr_seq++;
+                    g_m68k_cand_sp = 0u;
+                    g_snap_valid = 0;
+                    g_m68k_trk_active = 0;
+                }
+            }
+        } else {
+            g_m68k_wr_seq++;
+        }
+        if (m->sys) {
+            ((saturn *)m->sys)->sound_ram[a24 & (SOUND_RAM_SZ - 1u)] = v;
+            return;
+        }
+        (m68k_w8)(m, a, v);
+        return;
+    }
+    g_m68k_scsp_wr++;
+    g_m68k_wr_seq++;
+    g_m68k_cand_sp = 0u;
+    g_snap_valid = 0;
+    g_m68k_trk_active = 0;
+    (m68k_w8)(m, a, v);
+}
+static __attribute__((noinline)) void m68k_wr16_slow(m68k *m, uint32_t a, uint16_t v)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (a24 < 0x100000u) {
+        if (g_m68k_cand_sp != 0u) {
+            if (!(a24 < g_m68k_cand_sp && (g_m68k_cand_sp - a24) <= 64u)) {
+                if (!((a24 & 0x7FFFEu) == g_m68k_cand_cnt_a && m->pc == g_m68k_cand_cnt_pc)) {
+                    uint16_t prev = m->sys ? sram_r16_fast(((const saturn *)m->sys)->sound_ram, a24)
+                                           : (m68k_r16)(m, a24);
+                    if (prev != v) {
+                        g_m68k_wr_seq++;
+                        g_m68k_cand_sp = 0u;
+                        g_snap_valid = 0;
+                        g_m68k_trk_active = 0;
+                    }
+                }
+            }
+        } else {
+            g_m68k_wr_seq++;
+        }
+        if (m->sys) {
+            sram_w16_fast(((saturn *)m->sys)->sound_ram, a24, v);
+            return;
+        }
+        (m68k_w16)(m, a, v);
+        return;
+    }
+    g_m68k_scsp_wr++;
+    g_m68k_wr_seq++;
+    g_m68k_cand_sp = 0u;
+    g_snap_valid = 0;
+    g_m68k_trk_active = 0;
+    (m68k_w16)(m, a, v);
+}
+static __attribute__((noinline)) void m68k_wr32_slow(m68k *m, uint32_t a, uint32_t v)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (a24 < 0x100000u) {
+        if (g_m68k_cand_sp != 0u) {
+            if (!(a24 < g_m68k_cand_sp && (g_m68k_cand_sp - a24) <= 64u)) {
+                uint32_t prev = (m->sys && (a24 & (SOUND_RAM_SZ - 1u)) <= SOUND_RAM_SZ - 4u)
+                              ? sram_r32_fast(((const saturn *)m->sys)->sound_ram, a24)
+                              : (m68k_r32)(m, a24);
+                if (prev != v) {
+                    g_m68k_wr_seq++;
+                    g_m68k_cand_sp = 0u;
+                    g_snap_valid = 0;
+                    g_m68k_trk_active = 0;
+                }
+            }
+        } else {
+            g_m68k_wr_seq++;
+        }
+        if (m->sys) {
+            uint32_t o = a24 & (SOUND_RAM_SZ - 1u);
+            if (o <= SOUND_RAM_SZ - 4u) {
+                sram_w32_fast(((saturn *)m->sys)->sound_ram, o, v);
+                return;
+            }
+        }
+        (m68k_w32)(m, a, v);
+        return;
+    }
+    g_m68k_scsp_wr++;
+    g_m68k_wr_seq++;
+    g_m68k_cand_sp = 0u;
+    g_snap_valid = 0;
+    g_m68k_trk_active = 0;
+    (m68k_w32)(m, a, v);
+}
+
+static inline uint8_t m68k_rd8_trk(m68k *m, uint32_t a)
+{
+    if (__builtin_expect(!g_m68k_trk_active && (a & 0x00F00000u) == 0u && m->sys != NULL, 1))
+        return ((const saturn *)m->sys)->sound_ram[a & (SOUND_RAM_SZ - 1u)];
+    return m68k_rd8_slow(m, a);
+}
+static inline uint16_t m68k_rd16_trk(m68k *m, uint32_t a)
+{
+    if (__builtin_expect(!g_m68k_trk_active && (a & 0x00F00000u) == 0u && m->sys != NULL, 1))
+        return sram_r16_fast(((const saturn *)m->sys)->sound_ram, a);
+    return m68k_rd16_slow(m, a);
+}
+static inline uint32_t m68k_rd32_trk(m68k *m, uint32_t a)
+{
+    uint32_t o = a & (SOUND_RAM_SZ - 2u);
+    if (__builtin_expect(!g_m68k_trk_active && (a & 0x00F00000u) == 0u && o <= SOUND_RAM_SZ - 4u && m->sys != NULL, 1))
+        return sram_r32_fast(((const saturn *)m->sys)->sound_ram, o);
+    return m68k_rd32_slow(m, a);
+}
+static inline void m68k_wr8_trk(m68k *m, uint32_t a, uint8_t v)
+{
+    if (__builtin_expect(!g_m68k_trk_active && (a & 0x00F00000u) == 0u && m->sys != NULL, 1)) {
+        ((saturn *)m->sys)->sound_ram[a & (SOUND_RAM_SZ - 1u)] = v;
+        return;
+    }
+    m68k_wr8_slow(m, a, v);
+}
+static inline void m68k_wr16_trk(m68k *m, uint32_t a, uint16_t v)
+{
+    if (__builtin_expect(!g_m68k_trk_active && (a & 0x00F00000u) == 0u && m->sys != NULL, 1)) {
+        sram_w16_fast(((saturn *)m->sys)->sound_ram, a, v);
+        return;
+    }
+    m68k_wr16_slow(m, a, v);
+}
+static inline void m68k_wr32_trk(m68k *m, uint32_t a, uint32_t v)
+{
+    uint32_t o = a & (SOUND_RAM_SZ - 2u);
+    if (__builtin_expect(!g_m68k_trk_active && (a & 0x00F00000u) == 0u && o <= SOUND_RAM_SZ - 4u && m->sys != NULL, 1)) {
+        sram_w32_fast(((saturn *)m->sys)->sound_ram, o, v);
+        return;
+    }
+    m68k_wr32_slow(m, a, v);
+}
+#else
+static inline uint8_t m68k_rd8_trk(m68k *m, uint32_t a)
+{
+    uint32_t a24 = a & 0x00FFFFFFu;
+    if (__builtin_expect(a24 < 0x100000u, 1)) {
+        if (__builtin_expect(g_snap_valid && g_m68k_cand_cnt_a != 0xFFFFFFFFu &&
+            (a24 & 0x7FFFEu) == g_m68k_cand_cnt_a && m->pc != g_m68k_cand_cnt_pc, 0))
+            g_m68k_cand_cnt_rd = 1;
+        return (m68k_r8)(m, a);
+    }
+    if ((a24 & 0xFFEu) != 0x420u) g_m68k_io_rd++;
+    return (m68k_r8)(m, a);
+}
+static inline uint16_t m68k_rd16_trk(m68k *m, uint32_t a)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (__builtin_expect(a24 < 0x100000u, 1)) {
+        if (__builtin_expect(g_snap_valid && g_m68k_cand_cnt_a != 0xFFFFFFFFu &&
+            (a24 & 0x7FFFEu) == g_m68k_cand_cnt_a && m->pc != g_m68k_cand_cnt_pc, 0))
+            g_m68k_cand_cnt_rd = 1;
+        return (m68k_r16)(m, a);
+    }
+    if ((a24 & 0xFFEu) != 0x420u) g_m68k_io_rd++;
+    return (m68k_r16)(m, a);
+}
+static inline uint32_t m68k_rd32_trk(m68k *m, uint32_t a)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (__builtin_expect(a24 < 0x100000u, 1)) {
+        if (__builtin_expect(g_snap_valid && g_m68k_cand_cnt_a != 0xFFFFFFFFu && m->pc != g_m68k_cand_cnt_pc &&
+            ((a24 & 0x7FFFEu) == g_m68k_cand_cnt_a ||
+             (((a24 + 2u) & 0x7FFFEu) == g_m68k_cand_cnt_a)), 0))
+            g_m68k_cand_cnt_rd = 1;
+        return (m68k_r32)(m, a);
+    }
+    g_m68k_io_rd++;
+    return (m68k_r32)(m, a);
+}
+static inline void m68k_wr8_trk(m68k *m, uint32_t a, uint8_t v)
+{
+    uint32_t a24 = a & 0x00FFFFFFu;
+    if (__builtin_expect(a24 < 0x100000u, 1)) {
+        if (__builtin_expect(g_m68k_cand_sp != 0u, 0)) {
+            if (!(a24 < g_m68k_cand_sp && (g_m68k_cand_sp - a24) <= 64u)) {
+                if ((m68k_r8)(m, a24) != v) {
+                    g_m68k_wr_seq++;
+                    g_m68k_cand_sp = 0u;
+                    g_snap_valid = 0;
+                    g_m68k_trk_active = 0;
+                }
+            }
+        } else {
+            g_m68k_wr_seq++;
+        }
+        (m68k_w8)(m, a, v);
+        return;
+    }
+    g_m68k_scsp_wr++;
+    g_m68k_wr_seq++;
+    g_m68k_cand_sp = 0u;
+    g_snap_valid = 0;
+    g_m68k_trk_active = 0;
+    (m68k_w8)(m, a, v);
+}
+static inline void m68k_wr16_trk(m68k *m, uint32_t a, uint16_t v)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (__builtin_expect(a24 < 0x100000u, 1)) {
+        if (__builtin_expect(g_m68k_cand_sp != 0u, 0)) {
+            if (!(a24 < g_m68k_cand_sp && (g_m68k_cand_sp - a24) <= 64u)) {
+                if (!((a24 & 0x7FFFEu) == g_m68k_cand_cnt_a && m->pc == g_m68k_cand_cnt_pc)) {
+                    if ((m68k_r16)(m, a24) != v) {
+                        g_m68k_wr_seq++;
+                        g_m68k_cand_sp = 0u;
+                        g_snap_valid = 0;
+                        g_m68k_trk_active = 0;
+                    }
+                }
+            }
+        } else {
+            g_m68k_wr_seq++;
+        }
+        (m68k_w16)(m, a, v);
+        return;
+    }
+    g_m68k_scsp_wr++;
+    g_m68k_wr_seq++;
+    g_m68k_cand_sp = 0u;
+    g_snap_valid = 0;
+    g_m68k_trk_active = 0;
+    (m68k_w16)(m, a, v);
+}
+static inline void m68k_wr32_trk(m68k *m, uint32_t a, uint32_t v)
+{
+    uint32_t a24 = a & 0x00FFFFFEu;
+    if (__builtin_expect(a24 < 0x100000u, 1)) {
+        if (__builtin_expect(g_m68k_cand_sp != 0u, 0)) {
+            if (!(a24 < g_m68k_cand_sp && (g_m68k_cand_sp - a24) <= 64u)) {
+                if ((m68k_r32)(m, a24) != v) {
+                    g_m68k_wr_seq++;
+                    g_m68k_cand_sp = 0u;
+                    g_snap_valid = 0;
+                    g_m68k_trk_active = 0;
+                }
+            }
+        } else {
+            g_m68k_wr_seq++;
+        }
+        (m68k_w32)(m, a, v);
+        return;
+    }
+    g_m68k_scsp_wr++;
+    g_m68k_wr_seq++;
+    g_m68k_cand_sp = 0u;
+    g_snap_valid = 0;
+    g_m68k_trk_active = 0;
+    (m68k_w32)(m, a, v);
+}
+#endif
+
+#define m68k_r8(m, a)     m68k_rd8_trk((m), (a))
+#define m68k_r16(m, a)    m68k_rd16_trk((m), (a))
+#define m68k_r32(m, a)    m68k_rd32_trk((m), (a))
+#define m68k_w8(m, a, v)  m68k_wr8_trk((m), (a), (v))
+#define m68k_w16(m, a, v) m68k_wr16_trk((m), (a), (v))
+#define m68k_w32(m, a, v) m68k_wr32_trk((m), (a), (v))
 
 #define SR_ALL (M68K_SR_C|M68K_SR_V|M68K_SR_Z|M68K_SR_N|M68K_SR_X)
 
@@ -39,18 +426,44 @@ static void set_sr(m68k *m, uint16_t v)
 
 /* --------------------------------------------------------------- fetch -- */
 
-static uint16_t fetch16(m68k *m)
+static inline uint16_t fetch16(m68k *m)
 {
-    uint16_t v = m68k_r16(m, m->pc);
+#ifdef SATURN_3DS_FAST
+    uint32_t pc = m->pc;
+    m->pc = pc + 2u;
+    if (__builtin_expect(m->sys != NULL && (pc & 0x00FFFFFEu) < 0x100000u, 1)) {
+        uint16_t v;
+        memcpy(&v, ((const saturn *)m->sys)->sound_ram + (pc & (SOUND_RAM_SZ - 2u)), 2u);
+        return __builtin_bswap16(v);
+    }
+    return (m68k_r16)(m, pc);
+#else
+    uint16_t v = (m68k_r16)(m, m->pc);
     m->pc += 2;
     return v;
+#endif
 }
 
-static uint32_t fetch32(m68k *m)
+static inline uint32_t fetch32(m68k *m)
 {
-    uint32_t v = m68k_r32(m, m->pc);
+#ifdef SATURN_3DS_FAST
+    uint32_t pc = m->pc;
+    m->pc = pc + 4u;
+    uint32_t a24 = pc & 0x00FFFFFEu;
+    if (__builtin_expect(m->sys != NULL && a24 < 0x100000u, 1)) {
+        uint32_t o = a24 & (SOUND_RAM_SZ - 1u);
+        if (__builtin_expect(o <= SOUND_RAM_SZ - 4u, 1)) {
+            uint32_t v;
+            memcpy(&v, ((const saturn *)m->sys)->sound_ram + o, 4u);
+            return __builtin_bswap32(v);
+        }
+    }
+    return (m68k_r32)(m, pc);
+#else
+    uint32_t v = (m68k_r32)(m, m->pc);
     m->pc += 4;
     return v;
+#endif
 }
 
 /* ---------------------------------------------------- effective address -- */
@@ -304,6 +717,7 @@ static void ex_group0(m68k *m, int vector)
 
 void m68k_set_irq(m68k *m, int level, int vector)
 {
+    if (level > 0) m68k_notify_ext(m);
     m->irq_level  = level;
     m->irq_vector = vector;
 }
@@ -336,12 +750,13 @@ static void check_irq(m68k *m)
 
 void m68k_reset(m68k *m, void *sys)
 {
+    m68k_notify_ext(m);
     memset(m, 0, sizeof(*m));
     m->sys = sys;
     m->sr  = M68K_SR_S | 0x0700u;      /* supervisor, all interrupts masked */
-    m->ssp = m68k_r32(m, 0);
+    m->ssp = (m68k_r32)(m, 0);
     m->a[7] = m->ssp;
-    m->pc  = m68k_r32(m, 4);
+    m->pc  = (m68k_r32)(m, 4);
     m->irq_vector = -1;
 }
 
@@ -1190,23 +1605,376 @@ static void step(m68k *m)
     }
 }
 
+static __attribute__((noinline)) void m68k_begin_snap(m68k *m, uint32_t br_pc)
+{
+    g_snap_valid      = 1;
+    g_m68k_trk_active = 1;
+    g_snap_ext_seq = g_m68k_ext_seq;
+    g_snap_pc      = m->pc;
+    g_snap_br_pc   = br_pc;
+    g_snap_wr      = g_m68k_wr_seq;
+    g_snap_scsp_wr = g_m68k_scsp_wr;
+    g_snap_io_rd   = g_m68k_io_rd;
+    g_snap_sr      = m->sr;
+    g_snap_cyc     = m->cycles;
+    memcpy(g_snap_d, m->d, sizeof(g_snap_d));
+    memcpy(g_snap_a, m->a, sizeof(g_snap_a));
+    g_m68k_cand_sp     = m->a[7] & 0x00FFFFFFu;
+    g_m68k_cand_cnt_a  = 0xFFFFFFFFu;
+    g_m68k_cand_cnt_pc = 0u;
+    g_m68k_cand_cnt_rd = 0;
+
+    /* Recognize Sega SDDRVS-style `ADDQ.W #1, d16(An)` idle heartbeat counter
+     * at the loop header (opcode 0x5268..0x526F): allow that single counter
+     * word to increment if nothing else in the loop reads it. */
+    if (m->sys && (m->pc & 0x00FFFFFFu) < 0x080000u) {
+#ifdef SATURN_3DS_FAST
+        const uint8_t *sram = ((const saturn *)m->sys)->sound_ram;
+        uint16_t op0 = sram_r16_fast(sram, m->pc);
+        if ((op0 & 0xFFF8u) == 0x5268u) {
+            int16_t disp = (int16_t)sram_r16_fast(sram, m->pc + 2u);
+            uint32_t ea = (m->a[op0 & 7u] + (uint32_t)(int32_t)disp) & 0x00FFFFFEu;
+            if (ea < 0x080000u) {
+                g_m68k_cand_cnt_a  = ea & 0x7FFFEu;
+                g_m68k_cand_cnt_pc = m->pc + 4u;
+            }
+        }
+#else
+        uint16_t op0 = (m68k_r16)(m, m->pc);
+        if ((op0 & 0xFFF8u) == 0x5268u) {
+            int16_t disp = (int16_t)(m68k_r16)(m, m->pc + 2u);
+            uint32_t ea = (m->a[op0 & 7u] + (uint32_t)(int32_t)disp) & 0x00FFFFFEu;
+            if (ea < 0x080000u) {
+                g_m68k_cand_cnt_a  = ea & 0x7FFFEu;
+                g_m68k_cand_cnt_pc = m->pc + 4u;
+            }
+        }
+#endif
+    }
+}
+
+static __attribute__((noinline)) int m68k_handle_back_edge(m68k *m, uint32_t prev_pc, uint16_t br_op,
+                                                           uint64_t target, int persist)
+{
+    /* Only real branch-back opcodes (BRA, Bcc, JMP) can close an idle loop.
+     * Skipping RTS/RTE/BSR/JSR/DBF avoids 230+ false snapshots/frame and keeps
+     * g_m68k_trk_active=0 throughout active sound-driver loops! */
+    int is_loop_br = (((br_op & 0xF000u) == 0x6000u) && ((br_op & 0x0F00u) != 0x0100u)) ||
+                     ((br_op & 0xFFC0u) == 0x4EC0u);
+    if (!is_loop_br) return 0;
+
+    if (g_snap_valid && g_snap_ext_seq == g_m68k_ext_seq &&
+        m->pc == g_snap_pc &&
+        g_m68k_scsp_wr == g_snap_scsp_wr &&
+        g_m68k_io_rd == g_snap_io_rd &&
+        g_m68k_wr_seq == g_snap_wr &&
+        !g_m68k_cand_cnt_rd &&
+        m->sr == g_snap_sr &&
+        memcmp(m->d, g_snap_d, sizeof(g_snap_d)) == 0 &&
+        memcmp(m->a, g_snap_a, sizeof(g_snap_a)) == 0) {
+        uint64_t iter = m->cycles - g_snap_cyc;
+        if (iter > 0u && iter <= 8192u) {
+            if (persist) {
+                g_fold_active   = 1;
+                g_fold_ext_seq  = g_m68k_ext_seq;
+                g_fold_pc       = m->pc;
+                g_fold_iter_cyc = (uint32_t)iter;
+                g_fold_cnt_a    = g_m68k_cand_cnt_a;
+            }
+            if (m->cycles < target) {
+                uint64_t left = target - m->cycles;
+                uint32_t it32 = (uint32_t)iter;
+                uint64_t rep = (left <= 0x00FFFFFFu)
+                             ? (uint64_t)(((uint32_t)left + it32 - 1u) / it32)
+                             : ((left + iter - 1u) / iter);
+                m->cycles += rep * iter;
+                if (g_m68k_cand_cnt_a != 0xFFFFFFFFu && rep > 0u) {
+#ifdef SATURN_3DS_FAST
+                    if (m->sys) {
+                        uint8_t *sram = ((saturn *)m->sys)->sound_ram;
+                        uint16_t cur = sram_r16_fast(sram, g_m68k_cand_cnt_a);
+                        sram_w16_fast(sram, g_m68k_cand_cnt_a, (uint16_t)(cur + (uint16_t)rep));
+                    } else
+#endif
+                    {
+                        uint16_t cur = (m68k_r16)(m, g_m68k_cand_cnt_a);
+                        (m68k_w16)(m, g_m68k_cand_cnt_a, (uint16_t)(cur + (uint16_t)rep));
+                    }
+                }
+            }
+            return 1;
+        }
+    }
+    int keep_outer = g_snap_valid && g_snap_ext_seq == g_m68k_ext_seq &&
+                     g_m68k_scsp_wr == g_snap_scsp_wr &&
+                     g_m68k_io_rd == g_snap_io_rd &&
+                     g_m68k_wr_seq == g_snap_wr &&
+                     m->pc > g_snap_pc && m->pc <= g_snap_br_pc &&
+                     (m->cycles - g_snap_cyc) < 4096u;
+    if (!keep_outer)
+        m68k_begin_snap(m, prev_pc);
+    return 0;
+}
+
 uint32_t m68k_run(m68k *m, uint32_t cycles)
 {
     uint64_t start = m->cycles;
     uint64_t target = start + cycles;
     if (m->halted) return cycles;
 
-    /* `stepping` prevents SCSP register writes made by the current 68000 run
-     * from recursively entering its interrupt path.  Nothing outside the
-     * core can observe the one-instruction gaps where the old loop cleared
-     * and immediately re-set it, so keep it asserted for the whole batch.
-     * This removes two state stores and two subtractions from every sound-CPU
-     * instruction while preserving the interrupt check at each boundary. */
+    int persist = (m->sys != NULL);
+    if (!persist || g_fold_cpu != m) {
+        g_fold_cpu = m;
+        g_fold_active = 0;
+        g_snap_valid = 0;
+        g_m68k_cand_sp = 0u;
+        g_m68k_trk_active = 0;
+        g_m68k_cand_cnt_a = 0xFFFFFFFFu;
+    }
+
     m->stepping = 1;
+    check_irq(m);
+    if (m->halted || m->cycles >= target) {
+        m->stepping = 0;
+        return (uint32_t)(m->cycles - start);
+    }
+    if (m->stopped) {
+        m->cycles = target;
+        m->stepping = 0;
+        return (uint32_t)(m->cycles - start);
+    }
+
+    /* Fast O(1) persistent fold across m68k_run() calls while no external
+     * hardware event (SH-2/DMA Sound RAM write, SCSP SCIPD change, IRQ) occurred. */
+    if (persist && g_fold_active && g_fold_ext_seq == g_m68k_ext_seq &&
+        m->pc == g_fold_pc && g_fold_iter_cyc > 0u) {
+        uint64_t left = target - m->cycles;
+        uint64_t rep = (left <= 0x00FFFFFFu)
+                     ? (uint64_t)(((uint32_t)left + g_fold_iter_cyc - 1u) / g_fold_iter_cyc)
+                     : ((left + g_fold_iter_cyc - 1u) / g_fold_iter_cyc);
+        m->cycles += rep * g_fold_iter_cyc;
+        if (g_fold_cnt_a != 0xFFFFFFFFu && rep > 0u) {
+#ifdef SATURN_3DS_FAST
+            uint8_t *sram = ((saturn *)m->sys)->sound_ram;
+            uint16_t cur = sram_r16_fast(sram, g_fold_cnt_a);
+            sram_w16_fast(sram, g_fold_cnt_a, (uint16_t)(cur + (uint16_t)rep));
+#else
+            uint16_t cur = (m68k_r16)(m, g_fold_cnt_a);
+            (m68k_w16)(m, g_fold_cnt_a, (uint16_t)(cur + (uint16_t)rep));
+#endif
+        }
+        m->stepping = 0;
+        return (uint32_t)(m->cycles - start);
+    }
+
+#ifdef SATURN_3DS_FAST
+    if (__builtin_expect(persist, 1)) {
+        uint8_t * const sram = ((saturn *)m->sys)->sound_ram;
+        uint32_t pc = m->pc;
+        while (m->cycles < target) {
+            if (__builtin_expect(m->irq_level > 0, 0)) {
+                m->pc = pc;
+                check_irq(m);
+                pc = m->pc;
+                if (m->halted || m->cycles >= target) break;
+            }
+            if (__builtin_expect(m->stopped, 0)) {
+                m->cycles = target;
+                break;
+            }
+            if (__builtin_expect((pc & 0x00F80000u) == 0u && pc <= 0x07FFF8u, 1)) {
+                uint32_t prev_pc = pc;
+                uint16_t op = sram_r16_fast(sram, pc);
+                uint32_t hi = op >> 12;
+                if (hi == 6u) {
+                    /* BRA / BSR / Bcc (~34% of all SDDRVS M68K instructions!) */
+                    uint32_t base = pc + 2u;
+                    int cond = (op >> 8) & 15;
+                    int32_t disp = (int32_t)(int8_t)(op & 0xFFu);
+                    pc = base;
+                    if (disp == 0)       { disp = (int32_t)(int16_t)sram_r16_fast(sram, pc); pc += 2u; }
+                    else if (disp == -1) { disp = (int32_t)sram_r32_fast(sram, pc);          pc += 4u; }
+                    if (cond == 1) {
+                        uint32_t sp = m->a[7] - 4u;
+                        m->a[7] = sp;
+                        if (__builtin_expect(!g_m68k_trk_active && (sp & 0x00F00000u) == 0u &&
+                                             (sp & (SOUND_RAM_SZ - 2u)) <= SOUND_RAM_SZ - 4u, 1))
+                            sram_w32_fast(sram, sp, pc);
+                        else { m->pc = pc; m68k_wr32_slow(m, sp, pc); }
+                        pc = base + (uint32_t)disp;
+                        m->cycles += 22u;
+                        continue;
+                    }
+                    if (cond == 0 || cond_true(m, cond)) {
+                        pc = base + (uint32_t)disp;
+                        m->cycles += 14u;
+                        if (__builtin_expect(pc <= prev_pc, 0)) {
+                            m->pc = pc;
+                            if (m68k_handle_back_edge(m, prev_pc, op, target, persist)) break;
+                        }
+                    } else {
+                        m->cycles += 12u;
+                    }
+                    continue;
+                }
+                if ((op & 0xFFF8u) == 0x51C8u) {
+                    /* DBF Dn, d16 (~10.5% of all SDDRVS M68K instructions!) */
+                    int16_t disp = (int16_t)sram_r16_fast(sram, pc + 2u);
+                    int dn = op & 7;
+                    uint16_t c = (uint16_t)((m->d[dn] & 0xFFFFu) - 1u);
+                    m->d[dn] = (m->d[dn] & 0xFFFF0000u) | c;
+                    pc = (c != 0xFFFFu) ? (pc + 2u + (uint32_t)(int32_t)disp) : (pc + 4u);
+                    m->cycles += 14u;
+                    continue;
+                }
+                if (op == 0x4E75u) {
+                    /* RTS (~6.9% of all SDDRVS M68K instructions!) */
+                    uint32_t sp = m->a[7];
+                    m->a[7] = sp + 4u;
+                    if (__builtin_expect(!g_m68k_trk_active && (sp & 0x00F00000u) == 0u &&
+                                         (sp & (SOUND_RAM_SZ - 2u)) <= SOUND_RAM_SZ - 4u, 1))
+                        pc = sram_r32_fast(sram, sp);
+                    else { m->pc = pc + 2u; pc = m68k_rd32_slow(m, sp); }
+                    m->cycles += 20u;
+                    continue;
+                }
+                if ((op & 0xF1F8u) == 0x41E8u) {
+                    /* LEA d16(Am), An (~7.7% of all SDDRVS M68K instructions!) */
+                    int16_t disp = (int16_t)sram_r16_fast(sram, pc + 2u);
+                    m->a[(op >> 9) & 7] = m->a[op & 7] + (uint32_t)(int32_t)disp;
+                    pc += 4u;
+                    m->cycles += 8u;
+                    continue;
+                }
+                if ((op & 0xFFF8u) == 0x0810u) {
+                    /* BTST #imm, (An) (~5.5% of all SDDRVS M68K instructions!) */
+                    uint32_t bit = sram_r16_fast(sram, pc + 2u) & 7u;
+                    uint32_t addr = m->a[op & 7];
+                    pc += 4u;
+                    uint8_t v = __builtin_expect(!g_m68k_trk_active && (addr & 0x00F00000u) == 0u, 1)
+                              ? sram[addr & (SOUND_RAM_SZ - 1u)]
+                              : (m->pc = pc, m68k_rd8_slow(m, addr));
+                    m->sr = (uint16_t)((v & (1u << bit)) ? (m->sr & ~M68K_SR_Z) : (m->sr | M68K_SR_Z));
+                    m->cycles += 12u;
+                    continue;
+                }
+                if ((op & 0xF1F8u) == 0x1010u) {
+                    /* MOVE.B (Am), Dn (~3.3% of all SDDRVS M68K instructions!) */
+                    uint32_t addr = m->a[op & 7];
+                    pc += 2u;
+                    uint8_t v = __builtin_expect(!g_m68k_trk_active && (addr & 0x00F00000u) == 0u, 1)
+                              ? sram[addr & (SOUND_RAM_SZ - 1u)]
+                              : (m->pc = pc, m68k_rd8_slow(m, addr));
+                    int dn = (op >> 9) & 7;
+                    m->d[dn] = (m->d[dn] & 0xFFFFFF00u) | v;
+                    m->sr = (uint16_t)((m->sr & ~(M68K_SR_N|M68K_SR_Z|M68K_SR_V|M68K_SR_C)) |
+                                       (v == 0u ? M68K_SR_Z : ((v & 0x80u) ? M68K_SR_N : 0u)));
+                    m->cycles += 8u;
+                    continue;
+                }
+                if ((op & 0xF100u) == 0x7000u) {
+                    /* MOVEQ #imm8, Dn */
+                    uint32_t v = (uint32_t)(int32_t)(int8_t)(op & 0xFFu);
+                    m->d[(op >> 9) & 7] = v;
+                    m->sr = (uint16_t)((m->sr & ~(M68K_SR_N|M68K_SR_Z|M68K_SR_V|M68K_SR_C)) |
+                                       (v == 0u ? M68K_SR_Z : ((v & 0x80000000u) ? M68K_SR_N : 0u)));
+                    pc += 2u;
+                    m->cycles += 8u;
+                    continue;
+                }
+                if ((op & 0xF1F8u) == 0x2028u) {
+                    /* MOVE.L d16(Am), Dn */
+                    int16_t disp = (int16_t)sram_r16_fast(sram, pc + 2u);
+                    uint32_t addr = m->a[op & 7] + (uint32_t)(int32_t)disp;
+                    uint32_t o = addr & (SOUND_RAM_SZ - 2u);
+                    pc += 4u;
+                    uint32_t v = __builtin_expect(!g_m68k_trk_active && (addr & 0x00F00000u) == 0u && o <= SOUND_RAM_SZ - 4u, 1)
+                               ? sram_r32_fast(sram, o)
+                               : (m->pc = pc, m68k_rd32_slow(m, addr));
+                    m->d[(op >> 9) & 7] = v;
+                    m->sr = (uint16_t)((m->sr & ~(M68K_SR_N|M68K_SR_Z|M68K_SR_V|M68K_SR_C)) |
+                                       (v == 0u ? M68K_SR_Z : ((v & 0x80000000u) ? M68K_SR_N : 0u)));
+                    m->cycles += 8u;
+                    continue;
+                }
+                if ((op & 0xFFF8u) == 0x0640u) {
+                    /* ADDI.W #imm, Dn */
+                    uint32_t imm = sram_r16_fast(sram, pc + 2u);
+                    int dn = op & 7;
+                    uint32_t r = do_add(m, imm, m->d[dn] & 0xFFFFu, 1, 0);
+                    m->d[dn] = (m->d[dn] & 0xFFFF0000u) | (r & 0xFFFFu);
+                    pc += 4u;
+                    m->cycles += 12u;
+                    continue;
+                }
+                if ((op & 0xFFF8u) == 0x0240u) {
+                    /* ANDI.W #imm, Dn */
+                    uint32_t imm = sram_r16_fast(sram, pc + 2u);
+                    int dn = op & 7;
+                    uint32_t r = m->d[dn] & imm & 0xFFFFu;
+                    m->d[dn] = (m->d[dn] & 0xFFFF0000u) | r;
+                    m->sr = (uint16_t)((m->sr & ~(M68K_SR_N|M68K_SR_Z|M68K_SR_V|M68K_SR_C)) |
+                                       (r == 0u ? M68K_SR_Z : ((r & 0x8000u) ? M68K_SR_N : 0u)));
+                    pc += 4u;
+                    m->cycles += 12u;
+                    continue;
+                }
+                if ((op & 0xF1F8u) == 0x5040u) {
+                    /* ADDQ.W #imm, Dn */
+                    uint32_t data = (op >> 9) & 7;
+                    if (data == 0u) data = 8u;
+                    int dn = op & 7;
+                    uint32_t r = do_add(m, data, m->d[dn] & 0xFFFFu, 1, 0);
+                    m->d[dn] = (m->d[dn] & 0xFFFF0000u) | (r & 0xFFFFu);
+                    pc += 2u;
+                    m->cycles += 8u;
+                    continue;
+                }
+                if (op == 0x4E71u) {
+                    /* NOP */
+                    pc += 2u;
+                    m->cycles += 8u;
+                    continue;
+                }
+                m->pc = pc;
+                step(m);
+                pc = m->pc;
+                if (__builtin_expect(m->halted, 0)) break;
+                if (__builtin_expect(pc <= prev_pc, 0)) {
+                    if (m68k_handle_back_edge(m, prev_pc, op, target, persist)) break;
+                }
+            } else {
+                uint32_t prev_pc = pc;
+                m->pc = pc;
+                step(m);
+                pc = m->pc;
+                if (__builtin_expect(m->halted, 0)) break;
+                if (__builtin_expect(pc <= prev_pc, 0)) {
+                    uint16_t br_op = ((prev_pc & 0x00FFFFFFu) < 0x080000u) ? sram_r16_fast(sram, prev_pc) : 0u;
+                    if (m68k_handle_back_edge(m, prev_pc, br_op, target, persist)) break;
+                }
+            }
+        }
+        m->pc = pc;
+        m->stepping = 0;
+        return (uint32_t)(m->cycles - start);
+    }
+#endif
+
     while (m->cycles < target) {
-        check_irq(m);
-        if (m->halted || m->cycles >= target) break;
+        if (__builtin_expect(m->irq_level > 0, 0)) check_irq(m);
+        if (__builtin_expect(m->halted || m->cycles >= target, 0)) break;
+        if (__builtin_expect(m->stopped, 0)) {
+            m->cycles = target;
+            break;
+        }
+        uint32_t prev_pc = m->pc;
         step(m);
+        if (__builtin_expect(m->pc <= prev_pc, 0)) {
+            uint16_t br_op = (m->sys && (prev_pc & 0x00FFFFFFu) < 0x080000u)
+                           ? (m68k_r16)(m, prev_pc) : 0u;
+            if (m68k_handle_back_edge(m, prev_pc, br_op, target, persist)) break;
+        }
     }
     m->stepping = 0;
     return (uint32_t)(m->cycles - start);
@@ -1214,7 +1982,7 @@ uint32_t m68k_run(m68k *m, uint32_t cycles)
 
 int m68k_disasm(m68k *m, uint32_t pc, char *out, int outsz)
 {
-    uint16_t op = m68k_r16(m, pc);
+    uint16_t op = (m68k_r16)(m, pc);
     snprintf(out, (size_t)outsz, "%04X", op);
     return 2;
 }

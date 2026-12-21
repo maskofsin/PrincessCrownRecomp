@@ -10,6 +10,8 @@
  * font rendering is needed to know what the machine is doing.
  */
 #include "saturn.h"
+#include "savestate.h"
+#include "sh2_aot.h"
 #include "vulkan_renderer.h"
 #include "frame_pacing.h"
 #include "geometry_interp.h"
@@ -121,20 +123,38 @@ static void compose(saturn *s)
  *   byte 1 (pad1_lo): b7 Right b6 Left b5 Down b4 Up b3 Start b2 A b1 C b0 B
  *   byte 2 (pad1_hi): b7 R     b6 X    b5 Y    b4 Z  b3 L
  */
-/* The gamepad, if one is plugged in. SDL's GameController layer sits on top of
- * XInput on Windows, so any 360/One/generic pad reports the same button names
- * and no per-device mapping is needed here.
+/* Gamepad support (PS5 DualSense HIDAPI + generic SDL2 GameController).
  *
- * Face layout: a Saturn pad is two rows of three (X Y Z over A B C) plus two
- * shoulders, which does not fit a modern diamond exactly. The mapping below
- * keeps A/B/X/Y where a player expects them and puts Saturn C and Z on the
- * shoulder buttons, with the analogue triggers left for Saturn L/R:
+ * Three selectable Saturn mappings (configured in F1 -> Input & Motion and
+ * persisted in settings.ini under [Input] ControllerLayout):
  *
- *     Saturn  A B C   X Y Z   L  R    Start
- *     Pad     A B RB  X Y LB  LT RT   Start
+ *   0: PS5 / Princess Crown (default)
+ *      Cross=C (Atk/Confirm), Circle=B (Guard/Cancel), Square=A (Item Wheel),
+ *      Triangle=Y, L1/R1=L/R (Map/Bags/L+R Transform), L2/R2=X/Z, Options=Start
+ *   1: PS5 / Vanillaware (Sq=Atk)
+ *      Square=C (Atk/Confirm), Cross=A (Item Wheel), Circle=B (Guard/Cancel),
+ *      Triangle=Y, L1/R1=L/R, L2/R2=X/Z, Options=Start
+ *   2: Saturn Classic (6-Button)
+ *      Cross=A, Circle=B, R1=C, Square=X, Triangle=Y, L1=Z, L2/R2=L/R, Options=Start
+ *
+ * DualSense convenience hotkeys (Create/Share suppresses Saturn buttons while held):
+ *   Touchpad click / PS button / Create+Triangle : Toggle F1 Settings menu
+ *   R3 / Create+Options                          : Toggle F4 Fast-Forward
+ *   Create+R1 / Create+L1                        : Save / Load State (F5 / F7)
+ *   Create+D-Pad Right / Left                    : Next / Previous State Slot (F6)
  *
  * SATURN_PAD=0 ignores controllers entirely. */
 static SDL_GameController *g_pad;
+static char g_pad_label[128];
+static int  g_pad_l2_on, g_pad_r2_on;
+
+typedef struct pad_host_state {
+    int dpad_up, dpad_down, dpad_left, dpad_right;
+    int btn_a, btn_b, btn_x, btn_y;          /* PS5: Cross, Circle, Square, Triangle */
+    int btn_l1, btn_r1, btn_start, btn_back; /* PS5: L1, R1, Options, Create */
+    Sint16 axis_lx, axis_ly;
+    Sint16 axis_l2, axis_r2;
+} pad_host_state;
 
 static uint8_t signed_axis_byte(Sint16 axis)
 {
@@ -150,32 +170,180 @@ static uint8_t trigger_axis_byte(Sint16 axis)
     return (uint8_t)((value * 255 + 16383) / 32767);
 }
 
-static void pad_open_first(void)
+static const char *pad_type_label(SDL_GameControllerType type)
 {
-    int i;
-    if (g_pad) return;
-    for (i = 0; i < SDL_NumJoysticks(); i++) {
-        if (!SDL_IsGameController(i)) continue;
-        g_pad = SDL_GameControllerOpen(i);
-        if (g_pad) {
-            fprintf(stderr, "[pad] %s connected\n",
-                    SDL_GameControllerName(g_pad));
-            return;
-        }
+    switch (type) {
+    case SDL_CONTROLLER_TYPE_PS5: return "PS5 DualSense";
+    case SDL_CONTROLLER_TYPE_PS4: return "PS4 DualShock 4";
+    case SDL_CONTROLLER_TYPE_PS3: return "PS3 Controller";
+    case SDL_CONTROLLER_TYPE_XBOXONE: return "Xbox One/Series";
+    case SDL_CONTROLLER_TYPE_XBOX360: return "Xbox 360";
+    case SDL_CONTROLLER_TYPE_NINTENDO_SWITCH_PRO: return "Switch Pro";
+    case SDL_CONTROLLER_TYPE_VIRTUAL: return "Virtual Pad";
+    default: return "Gamepad";
     }
 }
 
-static void pad_close(SDL_JoystickID which)
+static const char *pad_layout_name(int layout)
+{
+    switch (layout) {
+    case 1: return "PS5 / Vanillaware (Sq=Atk)";
+    case 2: return "Saturn Classic (6-Button)";
+    default: return "PS5 / Princess Crown";
+    }
+}
+
+static int pad_type_priority(SDL_GameControllerType type)
+{
+    switch (type) {
+    case SDL_CONTROLLER_TYPE_PS5: return 100;
+    case SDL_CONTROLLER_TYPE_PS4: return 85;
+    case SDL_CONTROLLER_TYPE_PS3: return 80;
+    case SDL_CONTROLLER_TYPE_VIRTUAL: return 10;
+    default: return 50;
+    }
+}
+
+static void pad_open_index(int index, int layout)
+{
+    SDL_GameController *pad = SDL_GameControllerOpen(index);
+    if (!pad) return;
+    if (g_pad) SDL_GameControllerClose(g_pad);
+    g_pad = pad;
+    g_pad_l2_on = g_pad_r2_on = 0;
+    {
+        SDL_GameControllerType type = SDL_GameControllerGetType(g_pad);
+        const char *name = SDL_GameControllerName(g_pad);
+        const char *kind = pad_type_label(type);
+        if (name && *name)
+            snprintf(g_pad_label, sizeof g_pad_label, "%s (%s)", name, kind);
+        else
+            snprintf(g_pad_label, sizeof g_pad_label, "%s", kind);
+        fprintf(stderr, "[pad] %s connected [layout: %s]\n",
+                g_pad_label, pad_layout_name(layout));
+    }
+}
+
+static void pad_open_first(int layout)
+{
+    int i, best = -1, best_prio = -1;
+    if (g_pad) return;
+    for (i = 0; i < SDL_NumJoysticks(); i++) {
+        int prio;
+        if (!SDL_IsGameController(i)) continue;
+        prio = pad_type_priority(SDL_GameControllerTypeForIndex(i));
+        if (prio > best_prio) {
+            best_prio = prio;
+            best = i;
+        }
+    }
+    if (best >= 0) pad_open_index(best, layout);
+}
+
+static void pad_on_added(int device_index, int layout)
+{
+    if (!SDL_IsGameController(device_index)) return;
+    if (!g_pad) {
+        pad_open_index(device_index, layout);
+        return;
+    }
+    /* Prefer a newly connected PS5/physical controller over a lower-priority
+     * or virtual pad that happened to enumerate first. */
+    if (pad_type_priority(SDL_GameControllerTypeForIndex(device_index)) >
+        pad_type_priority(SDL_GameControllerGetType(g_pad))) {
+        pad_open_index(device_index, layout);
+    }
+}
+
+static void pad_close(SDL_JoystickID which, int layout)
 {
     if (!g_pad) return;
     if (SDL_JoystickInstanceID(
             SDL_GameControllerGetJoystick(g_pad)) != which) return;
     SDL_GameControllerClose(g_pad);
     g_pad = NULL;
+    g_pad_label[0] = '\0';
+    g_pad_l2_on = g_pad_r2_on = 0;
     fprintf(stderr, "[pad] disconnected\n");
+    pad_open_first(layout);
 }
 
-static void poll_pad(saturn *s)
+static void pad_map_host_to_saturn(const pad_host_state *in, int layout,
+                                   int pad1_analog, int *io_l2_on, int *io_r2_on,
+                                   uint8_t *io_lo, uint8_t *io_hi,
+                                   uint8_t *out_x, uint8_t *out_y,
+                                   uint8_t *out_l, uint8_t *out_r)
+{
+    const Sint16 dead = 8000;
+    uint8_t l_val = trigger_axis_byte(in->axis_l2);
+    uint8_t r_val = trigger_axis_byte(in->axis_r2);
+    uint8_t on_th  = pad1_analog ? 145u : 64u;
+    uint8_t off_th = pad1_analog ?  85u : 32u;
+    int l2_on, r2_on;
+
+    *out_x = signed_axis_byte(in->axis_lx);
+    *out_y = signed_axis_byte(in->axis_ly);
+    *out_l = l_val;
+    *out_r = r_val;
+
+    /* Real 3D Control Pad hysteresis (145/85) in analog mode; snappy digital
+     * trigger threshold (64/32, ~25% pull) for Standard Digital Pad games. */
+    l2_on = l_val >= on_th || (l_val > off_th && *io_l2_on);
+    r2_on = r_val >= on_th || (r_val > off_th && *io_r2_on);
+    *io_l2_on = l2_on;
+    *io_r2_on = r2_on;
+
+    /* Hold Create/Share to use hotkey chords without leaking Saturn inputs. */
+    if (in->btn_back) return;
+
+    /* In standard-pad mode the host stick remains a D-pad convenience.
+     * A 3D Control Pad reports the stick as full-range X/Y and keeps its
+     * physical D-pad separate, matching the real peripheral. */
+    if (in->dpad_right || (!pad1_analog && in->axis_lx >  dead)) *io_lo |= 0x80;
+    if (in->dpad_left  || (!pad1_analog && in->axis_lx < -dead)) *io_lo |= 0x40;
+    if (in->dpad_down  || (!pad1_analog && in->axis_ly >  dead)) *io_lo |= 0x20;
+    if (in->dpad_up    || (!pad1_analog && in->axis_ly < -dead)) *io_lo |= 0x10;
+    if (in->btn_start)                                           *io_lo |= 0x08;
+
+    if (layout == 2) {
+        /* Saturn Classic (6-Button): Cross=A, Circle=B, R1=C, Square=X,
+         * Triangle=Y, L1=Z, L2=L, R2=R. */
+        if (in->btn_a)  *io_lo |= 0x04;   /* Saturn A */
+        if (in->btn_b)  *io_lo |= 0x01;   /* Saturn B */
+        if (in->btn_r1) *io_lo |= 0x02;   /* Saturn C */
+        if (in->btn_x)  *io_hi |= 0x40;   /* Saturn X */
+        if (in->btn_y)  *io_hi |= 0x20;   /* Saturn Y */
+        if (in->btn_l1) *io_hi |= 0x10;   /* Saturn Z */
+        if (l2_on)      *io_hi |= 0x08;   /* Saturn L */
+        if (r2_on)      *io_hi |= 0x80;   /* Saturn R */
+    } else if (layout == 1) {
+        /* PS5 / Vanillaware (Sq=Atk): Square=C (Attack/Confirm), Cross=A
+         * (Item Wheel), Circle=B (Guard/Cancel), Triangle=Y, L1/R1=L/R,
+         * L2/R2=X/Z (or L/R in 3D analog mode). */
+        if (in->btn_a)  *io_lo |= 0x04;   /* Saturn A (Item Wheel) */
+        if (in->btn_b)  *io_lo |= 0x01;   /* Saturn B (Guard / Cancel) */
+        if (in->btn_x)  *io_lo |= 0x02;   /* Saturn C (Attack / Confirm) */
+        if (in->btn_y)  *io_hi |= 0x20;   /* Saturn Y */
+        if (in->btn_l1) *io_hi |= 0x08;   /* Saturn L */
+        if (in->btn_r1) *io_hi |= 0x80;   /* Saturn R */
+        if (l2_on)      *io_hi |= pad1_analog ? 0x08 : 0x40; /* L (3D) or X */
+        if (r2_on)      *io_hi |= pad1_analog ? 0x80 : 0x10; /* R (3D) or Z */
+    } else {
+        /* PS5 / Princess Crown (default): Cross=C (Attack/Confirm/Talk),
+         * Circle=B (Guard/Evade/Cancel), Square=A (Item Wheel), Triangle=Y,
+         * L1/R1=L/R (Map/Bags/L+R Transform), L2/R2=X/Z (or L/R in 3D mode). */
+        if (in->btn_x)  *io_lo |= 0x04;   /* Saturn A (Item Wheel) */
+        if (in->btn_b)  *io_lo |= 0x01;   /* Saturn B (Guard / Evade / Cancel) */
+        if (in->btn_a)  *io_lo |= 0x02;   /* Saturn C (Attack / Confirm / Talk) */
+        if (in->btn_y)  *io_hi |= 0x20;   /* Saturn Y */
+        if (in->btn_l1) *io_hi |= 0x08;   /* Saturn L */
+        if (in->btn_r1) *io_hi |= 0x80;   /* Saturn R */
+        if (l2_on)      *io_hi |= pad1_analog ? 0x08 : 0x40; /* L (3D) or X */
+        if (r2_on)      *io_hi |= pad1_analog ? 0x80 : 0x10; /* R (3D) or Z */
+    }
+}
+
+static void poll_pad(saturn *s, int layout)
 {
     const Uint8 *k = SDL_GetKeyboardState(NULL);
     uint8_t lo = 0, hi = 0;
@@ -199,38 +367,29 @@ static void poll_pad(saturn *s)
      * player can use either without a mode switch. */
     if (g_pad) {
         #define BTN(b) SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_##b)
-        /* In standard-pad mode the host stick remains a D-pad convenience.
-         * A 3D Control Pad reports the stick as full-range X/Y and keeps its
-         * physical D-pad separate, matching the real peripheral. */
-        Sint16 ax = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX);
-        Sint16 ay = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY);
-        Sint16 al = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
-        Sint16 ar = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
-        const Sint16 dead = 8000;
-
-        if (BTN(DPAD_RIGHT) || (!s->pad1_analog && ax >  dead)) lo |= 0x80;
-        if (BTN(DPAD_LEFT)  || (!s->pad1_analog && ax < -dead)) lo |= 0x40;
-        if (BTN(DPAD_DOWN)  || (!s->pad1_analog && ay >  dead)) lo |= 0x20;
-        if (BTN(DPAD_UP)    || (!s->pad1_analog && ay < -dead)) lo |= 0x10;
-        if (BTN(START))                    lo |= 0x08;
-        if (BTN(A))                        lo |= 0x04;   /* Saturn A */
-        if (BTN(RIGHTSHOULDER))            lo |= 0x02;   /* Saturn C */
-        if (BTN(B))                        lo |= 0x01;   /* Saturn B */
-
-        if (BTN(X))                        hi |= 0x40;   /* Saturn X */
-        if (BTN(Y))                        hi |= 0x20;   /* Saturn Y */
-        if (BTN(LEFTSHOULDER))             hi |= 0x10;   /* Saturn Z */
-        s->pad1_x = signed_axis_byte(ax);
-        s->pad1_y = signed_axis_byte(ay);
-        s->pad1_l = trigger_axis_byte(al);
-        s->pad1_r = trigger_axis_byte(ar);
-        /* The real 3D pad's analog-to-digital trigger hysteresis switches on
-         * at 145 and off at 85. Preserve the prior state in between. */
-        if (s->pad1_l >= 145 || (s->pad1_l > 85 && (s->pad1_hi & 0x08)))
-            hi |= 0x08;
-        if (s->pad1_r >= 145 || (s->pad1_r > 85 && (s->pad1_hi & 0x80)))
-            hi |= 0x80;
+        pad_host_state st;
+        st.dpad_up    = BTN(DPAD_UP);
+        st.dpad_down  = BTN(DPAD_DOWN);
+        st.dpad_left  = BTN(DPAD_LEFT);
+        st.dpad_right = BTN(DPAD_RIGHT);
+        st.btn_a      = BTN(A);
+        st.btn_b      = BTN(B);
+        st.btn_x      = BTN(X);
+        st.btn_y      = BTN(Y);
+        st.btn_l1     = BTN(LEFTSHOULDER);
+        st.btn_r1     = BTN(RIGHTSHOULDER);
+        st.btn_start  = BTN(START);
+        st.btn_back   = BTN(BACK);
+        st.axis_lx    = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX);
+        st.axis_ly    = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY);
+        st.axis_l2    = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERLEFT);
+        st.axis_r2    = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_TRIGGERRIGHT);
         #undef BTN
+        pad_map_host_to_saturn(&st, layout, s->pad1_analog,
+                               &g_pad_l2_on, &g_pad_r2_on,
+                               &lo, &hi,
+                               &s->pad1_x, &s->pad1_y,
+                               &s->pad1_l, &s->pad1_r);
     }
 
     s->pad1_lo = lo;
@@ -269,22 +428,24 @@ static uint32_t snd_target(void)
 }
 
 /* Sleep most of a field deadline, then use the performance counter for the
- * short final phase. The caller supplies an absolute deadline so render cost
- * is included in the cadence instead of being added on top of it. */
-static void pace_until(uint64_t deadline, uint64_t freq)
+ * short final phase. Eco mode (used on integrated GPUs) tightens the sleep
+ * margin and yields the thread until the final 0.5 ms to lower laptop CPU draw. */
+static void pace_until(uint64_t deadline, uint64_t freq, int eco)
 {
     uint64_t now = SDL_GetPerformanceCounter();
     if (now >= deadline) return;
     {
         double remain = (double)(deadline - now) / (double)freq;
-        if (remain > 0.004) {
-            Uint32 ms = (Uint32)((remain - 0.003) * 1000.0);
+        double margin = eco ? 0.0015 : 0.003;
+        if (remain > margin + 0.001) {
+            Uint32 ms = (Uint32)((remain - margin) * 1000.0);
             if (ms) SDL_Delay(ms);
         }
     }
-    while (SDL_GetPerformanceCounter() < deadline) {
+    while ((now = SDL_GetPerformanceCounter()) < deadline) {
 #ifdef _WIN32
-        YieldProcessor();
+        if (eco && (deadline - now) > freq / 2000u) SwitchToThread();
+        else YieldProcessor();
 #endif
     }
 }
@@ -312,18 +473,30 @@ static void frameprof_add(uint64_t present_tick, uint64_t freq,
                           double target_secs)
 {
     double interval_ms = 0.0;
-    if (frameprof_last_present)
-        interval_ms = 1000.0 * (double)(present_tick - frameprof_last_present) /
+    uint64_t prev_present = frameprof_last_present;
+    if (prev_present)
+        interval_ms = 1000.0 * (double)(present_tick - prev_present) /
                       (double)freq;
     frameprof_last_present = present_tick;
     if (!interval_ms) return;
 
+    double emu_ms = 1000.0 * (double)(emu_end - emu_begin) / (double)freq;
+    double render_ms = 1000.0 * (double)(render_end - emu_end) / (double)freq;
+    double wait_ms = 1000.0 * (double)(present_begin - render_end) / (double)freq;
+    double present_ms = 1000.0 * (double)(present_tick - present_begin) / (double)freq;
+    if (interval_ms > 28.0 && getenv("SATURN_VK_TIMING")) {
+        double gap_ms = emu_begin >= prev_present
+            ? 1000.0 * (double)(emu_begin - prev_present) / (double)freq : 0.0;
+        fprintf(stderr, "[spike] interval=%.2fms gap/ev=%.2f emu=%.2f render=%.2f wait=%.2f present=%.2f\n",
+                interval_ms, gap_ms, emu_ms, render_ms, wait_ms, present_ms);
+    }
+
     if (frameprof_count < FRAMEPROF_CAP)
         frameprof_interval_ms[frameprof_count++] = interval_ms;
-    frameprof_emu_ms += 1000.0 * (double)(emu_end - emu_begin) / (double)freq;
-    frameprof_render_ms += 1000.0 * (double)(render_end - emu_end) / (double)freq;
-    frameprof_wait_ms += 1000.0 * (double)(present_begin - render_end) / (double)freq;
-    frameprof_present_ms += 1000.0 * (double)(present_tick - present_begin) / (double)freq;
+    frameprof_emu_ms += emu_ms;
+    frameprof_render_ms += render_ms;
+    frameprof_wait_ms += wait_ms;
+    frameprof_present_ms += present_ms;
     if (interval_ms > target_secs * 1500.0) frameprof_late++;
 
     if (frameprof_count >= report_every) {
@@ -347,7 +520,7 @@ static void frameprof_add(uint64_t present_tick, uint64_t freq,
     }
 }
 
-static SDL_atomic_t audio_missing_frames, audio_underruns, audio_gain;
+static SDL_atomic_t audio_missing_frames, audio_underruns, audio_gain, audio_fast_forward;
 
 static void audio_cb(void *user, Uint8 *stream, int len)
 {
@@ -358,6 +531,16 @@ static void audio_cb(void *user, Uint8 *stream, int len)
     uint32_t fill = (s->snd_wp + SATURN_AUDIO_RING_FRAMES - s->snd_rp) % SATURN_AUDIO_RING_FRAMES;
     uint32_t got, i;
     uint32_t target = snd_target();
+
+    if (SDL_AtomicGet(&audio_fast_forward)) {
+        /* Keep the audio ring trimmed to a fresh target lead while muting
+         * host output during fast-forward, so resuming normal speed has no
+         * crackle or multi-second audio lag. */
+        if (fill > target)
+            s->snd_rp = (s->snd_rp + (fill - target)) % SATURN_AUDIO_RING_FRAMES;
+        SDL_memset(stream, 0, (size_t)len);
+        return;
+    }
 
     if (!primed) {
         if (fill < target) {
@@ -394,6 +577,37 @@ static void audio_cb(void *user, Uint8 *stream, int len)
             out[i] = (int16_t)((int32_t)out[i] * gain / 100);
 }
 
+static int apply_window_mode(SDL_Window *window, saturn_vk_renderer *vk,
+                             int fullscreen, int width, int height)
+{
+    if (SDL_SetWindowFullscreen(window, 0) != 0) return 0;
+    if (!fullscreen) {
+        SDL_SetWindowBordered(window, SDL_TRUE);
+        SDL_SetWindowSize(window, width, height);
+        return 1;
+    }
+#ifdef _WIN32
+    /* Intel Windows Vulkan WSI (DirectFlip / Independent Flip) stalls
+     * vkAcquireNextImageKHR for 25-570 ms every 15 frames when a borderless
+     * swapchain matches the exact monitor size. Only needed if the D3D11/DXGI
+     * zero-copy presentation bridge is disabled (e.g. SATURN_VK_DXGI=0). */
+    if (vk && saturn_vk_is_integrated(vk) && !saturn_vk_uses_dxgi(vk)) {
+        int disp = SDL_GetWindowDisplayIndex(window);
+        SDL_Rect b;
+        if (disp < 0) disp = 0;
+        if (SDL_GetDisplayBounds(disp, &b) == 0 && b.w > 0 && b.h > 0) {
+            SDL_SetWindowBordered(window, SDL_FALSE);
+            SDL_SetWindowPosition(window, b.x, b.y);
+            SDL_SetWindowSize(window, b.w, b.h + 1);
+            return 1;
+        }
+    }
+#endif
+    (void)vk;
+    SDL_SetWindowSize(window, width, height);
+    return SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0;
+}
+
 static void settings_apply(SDL_Window *window, saturn_vk_renderer *vk,
     saturn_runtime_settings *current, saturn_runtime_settings next,
     unsigned changed)
@@ -401,12 +615,21 @@ static void settings_apply(SDL_Window *window, saturn_vk_renderer *vk,
     char error[512] = {0};
     saturn_settings_normalize(&next);
     unsigned quality = GAME_OVERLAY_INTERNAL_SCALE | GAME_OVERLAY_TEXTURE_FILTER |
-                       GAME_OVERLAY_ANTIALIASING | GAME_OVERLAY_MODEL_SMOOTHING;
+                       GAME_OVERLAY_ANTIALIASING | GAME_OVERLAY_MODEL_SMOOTHING |
+                       GAME_OVERLAY_ASPECT_MODE | GAME_OVERLAY_PRESENT_FILTER |
+                       GAME_OVERLAY_MESH_TRANSPARENCY | GAME_OVERLAY_PIXEL_UPSCALER |
+                       GAME_OVERLAY_CRT_MODE | GAME_OVERLAY_COLOR_MODE;
     if (vk && (changed & quality) && !saturn_vk_set_quality(vk, &next, error, sizeof error)) {
         next.internal_scale = current->internal_scale;
         next.texture_filter = current->texture_filter;
         next.antialiasing = current->antialiasing;
         next.model_smoothing = current->model_smoothing;
+        next.aspect_mode = current->aspect_mode;
+        next.present_filter = current->present_filter;
+        next.mesh_transparency = current->mesh_transparency;
+        next.pixel_upscaler = current->pixel_upscaler;
+        next.crt_mode = current->crt_mode;
+        next.color_mode = current->color_mode;
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Rendering setting unavailable", error, window);
     }
     if (vk && (changed & GAME_OVERLAY_INTERPOLATION)) {
@@ -418,11 +641,7 @@ static void settings_apply(SDL_Window *window, saturn_vk_renderer *vk,
         }
     }
     if (changed & (GAME_OVERLAY_WINDOW | GAME_OVERLAY_FULLSCREEN)) {
-        int ok = SDL_SetWindowFullscreen(window, 0) == 0;
-        if (ok) {
-            SDL_SetWindowSize(window, next.window_width, next.window_height);
-            if (next.fullscreen) ok = SDL_SetWindowFullscreen(window, SDL_WINDOW_FULLSCREEN_DESKTOP) == 0;
-        }
+        int ok = apply_window_mode(window, vk, next.fullscreen, next.window_width, next.window_height);
         if (!ok) {
             next.fullscreen = !!(SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN);
             SDL_GetWindowSize(window, &next.window_width, &next.window_height);
@@ -430,7 +649,40 @@ static void settings_apply(SDL_Window *window, saturn_vk_renderer *vk,
         }
     }
     SDL_AtomicSet(&audio_gain, next.muted ? 0 : next.volume);
+    if (changed & GAME_OVERLAY_CONTROLLER_LAYOUT) {
+        fprintf(stderr, "[pad] layout: %s\n", pad_layout_name(next.controller_layout));
+    }
     *current = next;
+}
+
+static int save_bup_atomic(const saturn *s, const char *path)
+{
+    char tmp[540];
+    FILE *bf;
+    size_t written;
+    if (!path || !path[0]) return 0;
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    bf = fopen(tmp, "wb");
+    if (!bf) return 0;
+    written = fwrite(s->bup, 1, BUP_SIZE, bf);
+    if (fflush(bf) != 0) written = 0;
+    fclose(bf);
+    if (written != BUP_SIZE) {
+        remove(tmp);
+        return 0;
+    }
+#ifdef _WIN32
+    if (!MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        remove(tmp);
+        return 0;
+    }
+#else
+    if (rename(tmp, path) != 0) {
+        remove(tmp);
+        return 0;
+    }
+#endif
+    return 1;
 }
 
 static void settings_save_error(SDL_Window *window)
@@ -503,6 +755,7 @@ int main(int argc, char **argv)
     int           g_texw = 0, g_texh = 0;
     int running = 1, paused = 0;
     Uint64 settings_save_at = 0;
+    Uint64 bup_save_at = 0;
     unsigned settings_save_retries = 0;
     int release_overlay_input = 0;
     int no_bios = 0;
@@ -518,7 +771,19 @@ int main(int argc, char **argv)
                           (double)MASTER_CLOCK_NTSC;
     double   cur_fps = 0.0, audio_correction = 0.0;
     uint64_t title_mark = 0;
-    int      have_frame = 0, uncapped = 0, headless = 0, profile = 0, frame_profile = 0;
+    int      have_frame = 0, uncapped = 0, fast_forward = 0, headless = 0, profile = 0, frame_profile = 0;
+    int      state_slot = 1, pending_state_op = 0;
+    char     state_dir[512] = "";
+    char     state_toast[96] = "";
+    Uint64   state_toast_until = 0;
+    uint32_t game_hash = 0;
+    uint64_t test_save_frame = 0, test_load_frame = 0;
+    int      test_save_done = 0, test_load_done = 0;
+    const char *test_state_path = getenv("SATURN_TEST_STATE_PATH");
+    if (getenv("SATURN_TEST_SAVESTATE_FRAME"))
+        test_save_frame = strtoull(getenv("SATURN_TEST_SAVESTATE_FRAME"), NULL, 0);
+    if (getenv("SATURN_TEST_LOADSTATE_FRAME"))
+        test_load_frame = strtoull(getenv("SATURN_TEST_LOADSTATE_FRAME"), NULL, 0);
     unsigned frameprof_interval = 300;
     uint64_t max_frames = 0;
     unsigned present_hz=0;
@@ -533,7 +798,7 @@ int main(int argc, char **argv)
     if (argc < 2) {
         fprintf(stderr,
             "usage: saturnwin <games/<name>/game.toml> [nobios]\n"
-            "  F1 = settings, F2 = interpolation, space = pause/resume, f = single frame, esc = quit\n");
+            "  F1 = settings, F2 = interpolation, F4 = fast-forward, F5 = save state, F6 = slot, F7 = load state, space = pause, esc = quit\n");
         return 2;
     }
     /* A field is LINES_TOTAL scanlines of machine time now, so there is no
@@ -570,9 +835,11 @@ int main(int argc, char **argv)
                  ? (uint8_t)strtoul(getenv("SATURN_AREA"), NULL, 0)
                  : saturn_area_from_ip(ip.area);
     cdb_init(s, &d, &fs);
-    /* Keep the windowed runner's battery-backed SMPC state in the same
-     * per-game location as saturnboot.  The two binaries have separate mains,
-     * so boot.c's persistence setup does not apply here. */
+    /* Keep the windowed runner's battery-backed SMPC and internal Backup RAM
+     * state in the per-game directory beside game.toml so saves and RTC persist. */
+    char bup_path[512];
+    int  bup_raw = getenv("SATURN_BUPRAW") != NULL;
+    bup_path[0] = '\0';
     {
         const char *toml = argv[1];
         const char *slash = strrchr(toml, '/');
@@ -582,10 +849,33 @@ int main(int argc, char **argv)
         if (dirlen && dirlen < sizeof(s->smpc_state_path) - 16) {
             memcpy(s->smpc_state_path, toml, dirlen);
             strcpy(s->smpc_state_path + dirlen, "smpc.bin");
+            memcpy(bup_path, toml, dirlen);
+            strcpy(bup_path + dirlen, "bup.bin");
+            memcpy(state_dir, toml, dirlen);
+            state_dir[dirlen] = '\0';
         } else {
             strcpy(s->smpc_state_path, "smpc.bin");
+            strcpy(bup_path, "bup.bin");
+            state_dir[0] = '\0';
         }
+        game_hash = savestate_game_hash(g.name[0] ? g.name : ip.product_no);
         smpc_persist_load(s);
+        if (getenv("SATURN_SMEM")) {
+            unsigned a0, b0, c0, d0;
+            if (sscanf(getenv("SATURN_SMEM"), "%x,%x,%x,%x", &a0, &b0, &c0, &d0) == 4) {
+                s->smem[0] = (uint8_t)a0; s->smem[1] = (uint8_t)b0;
+                s->smem[2] = (uint8_t)c0; s->smem[3] = (uint8_t)d0;
+                s->smpc_ste = 1;
+            }
+        }
+        if (!bup_raw) {
+            FILE *bf = fopen(bup_path, "rb");
+            if (bf) {
+                if (fread(s->bup, 1, BUP_SIZE, bf) != BUP_SIZE)
+                    fprintf(stderr, "[bup] warning: short read on %s\n", bup_path);
+                fclose(bf);
+            }
+        }
     }
     smpc_padseq_load_env(s);
     if (g.bios[0] && !no_bios) {
@@ -648,6 +938,18 @@ int main(int argc, char **argv)
         c->r[15] = sp;
         bios_boot = 0;   /* the window now runs the GAME, not the BIOS UI */
     }
+    uint8_t first_read_sig[256] = {0};
+    size_t first_read_sig_len = image_size < sizeof first_read_sig ? image_size : sizeof first_read_sig;
+    uint32_t fastboot_hash = game_hash ^ 0x46425431u; /* "FBT1" */
+    if (first_read_sig_len) memcpy(first_read_sig, image, first_read_sig_len);
+    if (bios_boot) {
+        uint32_t h = fastboot_hash;
+        for (size_t i = 0; i < BIOS_SIZE; i += 64) { h ^= s->bios[i]; h *= 16777619u; }
+        for (size_t i = 0; i < first_read_sig_len; i++) { h ^= first_read_sig[i]; h *= 16777619u; }
+        h ^= load_addr; h *= 16777619u;
+        h ^= (uint32_t)image_size; h *= 16777619u;
+        fastboot_hash = h;
+    }
     free(image);
 
     printf("%s\n", g.name);
@@ -661,6 +963,12 @@ int main(int argc, char **argv)
     /* Windows otherwise permits a 15.6 ms scheduler tick, large enough to
      * miss an entire Saturn field when the pacer asks for a 1 ms yield. */
     SDL_SetHint(SDL_HINT_TIMER_RESOLUTION, "1");
+    /* Enable native HIDAPI support for PS5 DualSense over USB & Bluetooth and
+     * preserve positional face buttons (Cross=A, Circle=B, Square=X, Triangle=Y). */
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
+    SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_PLAYER_LED, "1");
+    SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
 #ifdef _WIN32
     /* Keep Vulkan's drawable and the overlay in physical pixels while SDL
      * input/window coordinates follow the monitor's logical DPI scale. */
@@ -692,11 +1000,77 @@ int main(int argc, char **argv)
         presentation_clock.hz = present_hz;
         SDL_AtomicSet(&audio_gain, settings.muted ? 0 : settings.volume);
     }
+    /* Authentic BIOS fast-boot: skip the ~9-second Saturn logo animation by
+     * loading (or building once on first launch) a validated post-IPL snapshot
+     * right at 1st-read entry, while always preserving current bup.bin & smpc.bin. */
+    {
+        int do_skip_bios = settings.skip_bios;
+        if (getenv("SATURN_SKIP_BIOS"))
+            do_skip_bios = atoi(getenv("SATURN_SKIP_BIOS")) != 0;
+        else if (getenv("SATURN_PADSEQ") || getenv("SATURN_PADSEQ_FILE") ||
+                 getenv("SATURN_TEST_LOADSTATE_FRAME") || getenv("SATURN_NO_FASTBOOT"))
+            do_skip_bios = 0;
+        if (bios_boot && do_skip_bios && first_read_sig_len >= 64) {
+            char fb_path[540], fb_err[256] = {0};
+            uint8_t *bup_bak = (uint8_t *)malloc(BUP_SIZE);
+            uint8_t smem_bak[4];
+            uint8_t ste_bak = s->smpc_ste;
+            memcpy(smem_bak, s->smem, sizeof smem_bak);
+            if (bup_bak) memcpy(bup_bak, s->bup, BUP_SIZE);
+            snprintf(fb_path, sizeof fb_path, "%sfastboot.sav", state_dir);
+            if (bup_bak && savestate_load(s, fb_path, fastboot_hash, fb_err, sizeof fb_err)) {
+                memcpy(s->bup, bup_bak, BUP_SIZE);
+                memcpy(s->smem, smem_bak, sizeof smem_bak);
+                s->smpc_ste = ste_bak;
+                s->bup_dirty = 0;
+                s->snd_rp = s->snd_wp = 0;
+                bios_boot = 0;
+                fprintf(stderr, "[boot] BIOS skipped via cache (%s -> PC %08X, field %llu)\n",
+                        fb_path, s->master.pc, (unsigned long long)s->frames);
+            } else if (bup_bak) {
+                int reached = 0;
+                fprintf(stderr, "[boot] building fast-boot cache (first run skips BIOS logo once)...\n");
+                for (unsigned f = 0; f < 1200 && !s->master.halted; f++) {
+                    saturn_run_field(s);
+                    if (s->master.pc >= load_addr &&
+                        s->master.pc < load_addr + (uint32_t)image_size) {
+                        size_t m = 0;
+                        while (m < first_read_sig_len &&
+                               bus_r8(s, load_addr + (uint32_t)m) == first_read_sig[m])
+                            m++;
+                        if (m == first_read_sig_len &&
+                            (sh2_aot_num_modules() == 0 || s->aot_retired > 0)) {
+                            reached = 1;
+                            break;
+                        }
+                    }
+                }
+                memcpy(s->bup, bup_bak, BUP_SIZE);
+                memcpy(s->smem, smem_bak, sizeof smem_bak);
+                s->smpc_ste = ste_bak;
+                s->bup_dirty = 0;
+                s->snd_rp = s->snd_wp = 0;
+                if (reached) {
+                    bios_boot = 0;
+                    if (savestate_save(s, fb_path, fastboot_hash, fb_err, sizeof fb_err))
+                        fprintf(stderr, "[boot] BIOS skipped -> game PC %08X (field %llu); cached %s\n",
+                                s->master.pc, (unsigned long long)s->frames, fb_path);
+                    else
+                        fprintf(stderr, "[boot] BIOS skipped -> game PC %08X (cache save skipped: %s)\n",
+                                s->master.pc, fb_err);
+                } else {
+                    fprintf(stderr, "[boot] fast-boot guard reached at PC %08X; continuing normally\n",
+                            s->master.pc);
+                }
+            }
+            free(bup_bak);
+        }
+    }
     if (!getenv("SATURN_PAD") || strcmp(getenv("SATURN_PAD"), "0") != 0) {
         if (SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER) != 0)
             fprintf(stderr, "[pad] controllers unavailable: %s\n", SDL_GetError());
         else
-            pad_open_first();
+            pad_open_first(settings.controller_layout);
     }
     /* Open at 4:3. PANEL_W/PANEL_H size the DEBUG panel (784x372, about 2.1:1);
      * using them for the window made every game open stretched wide. */
@@ -734,7 +1108,7 @@ int main(int argc, char **argv)
      * through GDI and captures fine. (The alternative, for anyone who wants to
      * keep D3D, is to set OBS's capture method to "Windows 10 (1903+)".) */
     if (use_vk) {
-        vk = saturn_vk_create(win, s, vk_error, sizeof vk_error);
+        vk = saturn_vk_create_with_gpu(win, s, settings.gpu_preference, vk_error, sizeof vk_error);
         if (!vk) {
             const char *rd = getenv("SATURN_RENDERER");
             if (rd && !strcmp(rd, "vulkan")) {
@@ -769,7 +1143,8 @@ int main(int argc, char **argv)
     }
     /* Keep every F1 control reachable at the smallest output preset. */
     SDL_SetWindowMinimumSize(win, SATURN_MIN_WINDOW_WIDTH, SATURN_MIN_WINDOW_HEIGHT);
-    if (settings.fullscreen && SDL_SetWindowFullscreen(win, SDL_WINDOW_FULLSCREEN_DESKTOP)) {
+    if (settings.fullscreen &&
+        !apply_window_mode(win, vk, 1, settings.window_width, settings.window_height)) {
         fprintf(stderr, "[settings] fullscreen unavailable: %s\n", SDL_GetError());
         settings.fullscreen = 0;
     }
@@ -778,6 +1153,8 @@ int main(int argc, char **argv)
             fprintf(stderr, "[video] saved rendering options unavailable: %s\n", vk_error);
             settings.internal_scale = 1;
             settings.texture_filter = settings.antialiasing = settings.model_smoothing = 0;
+            settings.aspect_mode = settings.present_filter = settings.mesh_transparency = 0;
+            settings.pixel_upscaler = settings.crt_mode = settings.color_mode = 0;
             saturn_vk_set_quality(vk, &settings, vk_error, sizeof vk_error);
         }
         overlay = game_overlay_create(win, vk_error, sizeof vk_error);
@@ -786,6 +1163,8 @@ int main(int argc, char **argv)
             game_overlay_destroy(overlay);
             overlay = NULL;
         }
+        if (s->frames > 0)
+            saturn_vk_sync_from_cpu(vk, s, vk_error, sizeof vk_error);
     }
 
     /* Audio. The core fills a ring from the scheduler and the callback drains
@@ -889,12 +1268,30 @@ int main(int argc, char **argv)
             }
             /* Hot-plug: a pad plugged in mid-session should just start
              * working, and unplugging one must not leave a dangling handle. */
-            if (e.type == SDL_CONTROLLERDEVICEADDED)   pad_open_first();
-            if (e.type == SDL_CONTROLLERDEVICEREMOVED) pad_close(e.cdevice.which);
+            if (e.type == SDL_CONTROLLERDEVICEADDED)
+                pad_on_added(e.cdevice.which, settings.controller_layout);
+            if (e.type == SDL_CONTROLLERDEVICEREMOVED)
+                pad_close(e.cdevice.which, settings.controller_layout);
+            /* Create/Share + Triangle toggles the settings panel even when a
+             * wrapper (e.g. DS4Windows / XInput) does not expose Touchpad. */
+            if (overlay && e.type == SDL_CONTROLLERBUTTONDOWN &&
+                e.cbutton.button == SDL_CONTROLLER_BUTTON_Y &&
+                g_pad && SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_BACK)) {
+                if (!overlay_input) {
+                    game_overlay_input_begin(overlay);
+                    overlay_input = 1;
+                }
+                game_overlay_toggle(overlay);
+                overlay_captured = 1;
+                continue;
+            }
             /* A closed settings panel does no layout, input-context work or
-             * drawable-size queries. Start its input frame only on F1. */
-            if (overlay && !overlay_input && e.type == SDL_KEYDOWN &&
-                !e.key.repeat && e.key.keysym.sym == SDLK_F1) {
+             * drawable-size queries. Start its input frame on F1, Touchpad or PS. */
+            if (overlay && !overlay_input &&
+                ((e.type == SDL_KEYDOWN && !e.key.repeat && e.key.keysym.sym == SDLK_F1) ||
+                 (e.type == SDL_CONTROLLERBUTTONDOWN &&
+                  (e.cbutton.button == SDL_CONTROLLER_BUTTON_TOUCHPAD ||
+                   e.cbutton.button == SDL_CONTROLLER_BUTTON_GUIDE)))) {
                 game_overlay_input_begin(overlay);
                 overlay_input = 1;
             }
@@ -929,6 +1326,32 @@ int main(int argc, char **argv)
                         fprintf(stderr,"[geometry] F3 capture armed at field %s: %s\n",start,getenv("SATURN_GEOMETRY_CAPTURE"));
                     }
                     break;
+                case SDLK_F4:
+                    if (!e.key.repeat) {
+                        fast_forward = !fast_forward;
+                        SDL_AtomicSet(&audio_fast_forward, fast_forward);
+                        field_deadline = 0;
+                        presentation_deadline = 0;
+                        audio_correction = 0.0;
+                        fprintf(stderr, "[speed] fast-forward %s (F4)\n",
+                                fast_forward ? "on" : "off");
+                    }
+                    break;
+                case SDLK_F5:
+                    if (!e.key.repeat) pending_state_op = 1;
+                    break;
+                case SDLK_F6:
+                    if (!e.key.repeat) {
+                        state_slot = (state_slot % 5) + 1;
+                        snprintf(state_toast, sizeof state_toast, "State slot %d", state_slot);
+                        state_toast_until = SDL_GetTicks64() + 2000;
+                        title_mark = 0;
+                        fprintf(stderr, "[state] selected slot %d (F6)\n", state_slot);
+                    }
+                    break;
+                case SDLK_F7:
+                    if (!e.key.repeat) pending_state_op = 2;
+                    break;
                 case SDLK_SPACE:  paused = !paused; break;
                 case SDLK_f:      step_one = 1; break;
                 case SDLK_F1:
@@ -938,6 +1361,37 @@ int main(int argc, char **argv)
                     }
                     break;
                 default: break;
+                }
+            }
+            if (e.type == SDL_CONTROLLERBUTTONDOWN) {
+                int back_held = g_pad && SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_BACK);
+                if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSTICK ||
+                    (back_held && e.cbutton.button == SDL_CONTROLLER_BUTTON_START)) {
+                    fast_forward = !fast_forward;
+                    SDL_AtomicSet(&audio_fast_forward, fast_forward);
+                    field_deadline = 0;
+                    presentation_deadline = 0;
+                    audio_correction = 0.0;
+                    fprintf(stderr, "[speed] fast-forward %s (pad)\n",
+                            fast_forward ? "on" : "off");
+                } else if (back_held && !game_overlay_is_open(overlay)) {
+                    if (e.cbutton.button == SDL_CONTROLLER_BUTTON_RIGHTSHOULDER) {
+                        pending_state_op = 1;
+                    } else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_LEFTSHOULDER) {
+                        pending_state_op = 2;
+                    } else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_RIGHT) {
+                        state_slot = (state_slot % 5) + 1;
+                        snprintf(state_toast, sizeof state_toast, "State slot %d", state_slot);
+                        state_toast_until = SDL_GetTicks64() + 2000;
+                        title_mark = 0;
+                        fprintf(stderr, "[state] selected slot %d (pad)\n", state_slot);
+                    } else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_LEFT) {
+                        state_slot = ((state_slot + 3) % 5) + 1;
+                        snprintf(state_toast, sizeof state_toast, "State slot %d", state_slot);
+                        state_toast_until = SDL_GetTicks64() + 2000;
+                        title_mark = 0;
+                        fprintf(stderr, "[state] selected slot %d (pad)\n", state_slot);
+                    }
                 }
             }
         }
@@ -964,16 +1418,40 @@ int main(int argc, char **argv)
             view.present_fps = (float)(present_hz ? presentation_fps : cur_fps);
             view.game_title = g.name;
             view.renderer_name = saturn_vk_device_name(vk);
+            view.controller_name = g_pad_label[0] ? g_pad_label : NULL;
+            view.state_slot = state_slot;
             saturn_vk_interpolation_stats(vk, &view.interpolation_matches, &view.interpolation_span);
             game_overlay_actions actions = {0};
             const game_overlay_draw_data *draw = game_overlay_build(overlay, &view, &actions, dw, dh, dpi);
             if (actions.changed) {
                 settings_apply(win, vk, &settings, actions.settings, actions.changed);
-                settings_save_at = SDL_GetTicks64() + 250;
-                settings_save_retries = 0;
+                if (actions.changed & GAME_OVERLAY_GPU_PREFERENCE) {
+                    /* Switching Vulkan ICDs (e.g. NVIDIA <-> Intel) on an already-bound
+                     * Win32 HWND swapchain can fail under Optimus; persist immediately
+                     * so the new GPU is selected cleanly on next launch. */
+                    saturn_settings_save(&settings, settings_path);
+                    settings_save_at = 0;
+                    settings_save_retries = 0;
+                    snprintf(state_toast, sizeof state_toast, "GPU preference saved (restart to apply)");
+                    state_toast_until = SDL_GetTicks64() + 3000;
+                    title_mark = 0;
+                    fprintf(stderr, "[video] GPU preference saved (%d) — restart game to apply\n",
+                            settings.gpu_preference);
+                } else {
+                    settings_save_at = SDL_GetTicks64() + 250;
+                    settings_save_retries = 0;
+                }
             }
+            if (actions.next_slot) {
+                state_slot = (state_slot % 5) + 1;
+                snprintf(state_toast, sizeof state_toast, "State slot %d", state_slot);
+                state_toast_until = SDL_GetTicks64() + 2000;
+                title_mark = 0;
+            }
+            if (actions.save_state) pending_state_op = 1;
+            if (actions.load_state) pending_state_op = 2;
             if (actions.resume) game_overlay_set_open(overlay, 0);
-            saturn_vk_overlay_draw(vk, game_overlay_is_open(overlay) ? draw : NULL);
+            if (vk) saturn_vk_overlay_draw(vk, game_overlay_is_open(overlay) ? draw : NULL);
             if (actions.diagnostics) diagnostics_toggle(&diagnostics);
             if (actions.quit) running = 0;
         } else if (use_vk) saturn_vk_overlay_draw(vk, NULL);
@@ -1006,7 +1484,7 @@ int main(int argc, char **argv)
             presentation_mark_count = presentation_total;
         }
         if (overlay_captured || game_overlay_is_open(overlay)) release_overlay_input = 1;
-        poll_pad(s);
+        poll_pad(s, settings.controller_layout);
         if (release_overlay_input || (diagnostics.window && SDL_GetKeyboardFocus() == diagnostics.window)) {
             /* A held Enter/face button used to resume the menu must not turn
              * into Start/an attack until the player releases it. */
@@ -1030,7 +1508,7 @@ int main(int argc, char **argv)
              * crystal, so apply only a smoothed +/-0.1% trim; the former raw
              * +/-1% correction visibly modulated frame delivery. */
             double period = field_secs;
-            if (audio_dev) {
+            if (audio_dev && !uncapped && !fast_forward) {
                 uint32_t fill = (s->snd_wp + SATURN_AUDIO_RING_FRAMES - s->snd_rp) % SATURN_AUDIO_RING_FRAMES;
                 double   tgt  = (double)snd_target();
                 double   err  = ((double)fill - tgt) / tgt;
@@ -1123,9 +1601,26 @@ int main(int argc, char **argv)
         /* Diagnostics consumes the completed field before the worker starts
          * modifying guest state for the next one. */
         diagnostics_render(&diagnostics, s);
+        if (bup_path[0] && !bup_raw) {
+            if (s->bup_dirty) {
+                s->bup_dirty = 0;
+                bup_save_at = SDL_GetTicks64() + 500;
+            }
+            if (bup_save_at && SDL_GetTicks64() >= bup_save_at) {
+                if (save_bup_atomic(s, bup_path)) bup_save_at = 0;
+                else bup_save_at = SDL_GetTicks64() + 250;
+            }
+        }
+        if (test_save_frame && !test_save_done && frame >= test_save_frame) {
+            pending_state_op = 1;
+            test_save_done = 1;
+        } else if (test_load_frame && !test_load_done && frame >= test_load_frame) {
+            pending_state_op = 2;
+            test_load_done = 1;
+        }
         if(present_hz && (advanced || presentation_changed)) {
             picture_snapshot(&g_picture,s);
-            if(advanced && running && !paused && (!max_frames || frame<max_frames)) {
+            if(advanced && running && !paused && !pending_state_op && (!max_frames || frame<max_frames)) {
                 SDL_SemPost(worker.start);worker_pending=1;
             }
         }
@@ -1144,13 +1639,31 @@ int main(int argc, char **argv)
                 SDL_GetRendererOutputSize(ren, &ww, &wh);
                 if (g_debug) {
                     dst.x = dst.y = 0; dst.w = ww; dst.h = wh;
+                } else if (settings.aspect_mode == 2) {
+                    dst.x = dst.y = 0; dst.w = ww; dst.h = wh;
+                } else if (settings.aspect_mode == 1 && g_texw > 0 && g_texh > 0 && ww >= g_texw && wh >= g_texh) {
+                    int kx = ww / g_texw, ky = wh / g_texh, k = kx < ky ? kx : ky;
+                    dst.w = g_texw * k; dst.h = g_texh * k;
+                    dst.x = (ww - dst.w) / 2; dst.y = (wh - dst.h) / 2;
                 } else if (ww * 3 <= wh * 4) {      /* window taller than 4:3 */
                     dst.w = ww; dst.h = ww * 3 / 4;
+                    dst.x = (ww - dst.w) / 2; dst.y = (wh - dst.h) / 2;
                 } else {                            /* window wider than 4:3 */
                     dst.h = wh; dst.w = wh * 4 / 3;
+                    dst.x = (ww - dst.w) / 2; dst.y = (wh - dst.h) / 2;
                 }
-                if (!g_debug) { dst.x = (ww - dst.w) / 2; dst.y = (wh - dst.h) / 2; }
                 SDL_RenderCopy(ren, show, NULL, &dst);
+            }
+        }
+        /* Submit enhanced 4x/FXAA/CRT compute work BEFORE pace_until() when not
+         * running multi-picture interpolation, so the GPU executes shaders in
+         * parallel with CPU frame pacing instead of blocking after the deadline. */
+        int use_interp_loop = use_vk && present_hz && advanced && !fast_forward;
+        if (!headless && use_vk && !use_interp_loop && presentation_active) {
+            if (!saturn_vk_interpolation_render(vk, present_hz ? &g_picture : s,
+                    1.0f, g_texw, g_texh, vk_error, sizeof vk_error)) {
+                fprintf(stderr, "[video] enhanced frame failed: %s\n", vk_error);
+                running = 0;
             }
         }
         render_end = SDL_GetPerformanceCounter();
@@ -1158,11 +1671,13 @@ int main(int argc, char **argv)
         /* Ordinary late fields keep the same clock timeline. Re-anchoring
          * every deadline at the last actual present made alternating heavy
          * and light fields permanently slow the game and drain its audio. */
-        if (!present_hz && advanced && !uncapped && !step_one && field_deadline)
-            pace_until(field_deadline, perf_freq);
+        int fast_mode = uncapped || fast_forward;
+        int eco_pace = !getenv("SATURN_STRICT_PACE");
+        if ((!present_hz || fast_forward) && advanced && !fast_mode && !step_one && field_deadline)
+            pace_until(field_deadline, perf_freq, eco_pace);
         present_begin = SDL_GetPerformanceCounter();
-        if (!headless) {
-            if(use_vk && present_hz && advanced) {
+        if (!headless && running) {
+            if(use_interp_loop) {
                 unsigned pictures=geometry_bank(&presentation_clock);
                 for(unsigned picture=0;picture<pictures;picture++) {
                     float alpha=(float)geometry_pay(&presentation_clock);
@@ -1174,7 +1689,7 @@ int main(int argc, char **argv)
                         if(saturn_vk_readback(vk,g_frame,g_texw,g_texh,vk_error,sizeof vk_error))png_write(path,g_frame,g_texw,g_texh);
                         fprintf(stderr,"[interp-capture] field %llu picture %u alpha %.6f\n",(unsigned long long)frame,picture,alpha);
                     }
-                    if(!uncapped && !step_one && presentation_deadline)pace_until(presentation_deadline,perf_freq);
+                    if(!uncapped && !step_one && presentation_deadline)pace_until(presentation_deadline,perf_freq,eco_pace);
                     if(!saturn_vk_present(vk,vk_error,sizeof vk_error)){running=0;break;}
                     uint64_t now=SDL_GetPerformanceCounter();presentation_total++;
                     if(interpolation_last && interpolation_samples<600)
@@ -1195,14 +1710,22 @@ int main(int argc, char **argv)
                     }
                 }
             } else if (use_vk) {
-                /* Quality features are independent of interpolation. Replay
-                 * the current picture at its endpoint, including while the
-                 * game is paused so the F1 UI remains responsive. */
-                if (presentation_active &&
-                    !saturn_vk_interpolation_render(vk, present_hz ? &g_picture : s,
-                        1.0f, g_texw, g_texh, vk_error, sizeof vk_error)) {
-                    fprintf(stderr, "[video] enhanced frame failed: %s\n", vk_error);
-                    running = 0;
+                {
+                    static int disp_capture_done;
+                    const char *disp_path = getenv("SATURN_VK_CAPTURE_DISPLAY");
+                    const char *disp_field = getenv("SATURN_VK_CAPTURE_FRAME");
+                    uint64_t target_f = disp_field ? strtoull(disp_field, NULL, 0) : 1;
+                    if (disp_path && !disp_capture_done && s->frames >= target_f) {
+                        uint32_t *disp_buf = (uint32_t *)malloc(4096u * 2160u * sizeof(uint32_t));
+                        int cw = 0, ch = 0;
+                        disp_capture_done = 1;
+                        if (disp_buf && saturn_vk_readback_display(vk, disp_buf, &cw, &ch, 4096, 2160, vk_error, sizeof vk_error) &&
+                            png_write(disp_path, disp_buf, cw, ch) == 0)
+                            fprintf(stderr, "[video] captured display %dx%d field %llu to %s\n",
+                                    cw, ch, (unsigned long long)s->frames, disp_path);
+                        else fprintf(stderr, "[video] display capture failed: %s\n", vk_error);
+                        free(disp_buf);
+                    }
                 }
                 if (!saturn_vk_present(vk, vk_error, sizeof vk_error)) {
                     fprintf(stderr, "[video] Vulkan present failed: %s\n", vk_error);
@@ -1213,7 +1736,56 @@ int main(int argc, char **argv)
         } else {
             present_end = present_begin;
         }
-        if (advanced && !uncapped && !step_one)
+        if (pending_state_op && !worker_pending) {
+            char state_path[540], state_err[256] = {0};
+            if (test_state_path && test_state_path[0])
+                snprintf(state_path, sizeof state_path, "%s", test_state_path);
+            else
+                snprintf(state_path, sizeof state_path, "%sstate%d.sav", state_dir, state_slot);
+            if (pending_state_op == 1) {
+                int ok = 1;
+                if (use_vk) ok = saturn_vk_sync_to_cpu(vk, s, state_err, sizeof state_err);
+                if (ok) ok = savestate_save(s, state_path, game_hash, state_err, sizeof state_err);
+                if (ok) {
+                    snprintf(state_toast, sizeof state_toast, "Saved slot %d", state_slot);
+                    fprintf(stderr, "[state] saved slot %d (%s, frame %llu, PC %08X)\n",
+                            state_slot, state_path, (unsigned long long)s->frames, s->master.pc);
+                } else {
+                    snprintf(state_toast, sizeof state_toast, "Save failed");
+                    fprintf(stderr, "[state] save slot %d failed: %s\n", state_slot, state_err);
+                }
+            } else if (pending_state_op == 2) {
+                int ok = 0;
+                if (bup_path[0] && !bup_raw && (s->bup_dirty || bup_save_at)) {
+                    save_bup_atomic(s, bup_path);
+                    s->bup_dirty = 0;
+                    bup_save_at = 0;
+                }
+                if (audio_dev) SDL_LockAudioDevice(audio_dev);
+                ok = savestate_load(s, state_path, game_hash, state_err, sizeof state_err);
+                if (audio_dev) SDL_UnlockAudioDevice(audio_dev);
+                if (ok && use_vk)
+                    ok = saturn_vk_sync_from_cpu(vk, s, state_err, sizeof state_err);
+                if (ok) {
+                    have_frame = 0;
+                    field_deadline = 0;
+                    presentation_deadline = 0;
+                    audio_correction = 0.0;
+                    if (present_hz) picture_snapshot(&g_picture, s);
+                    snprintf(state_toast, sizeof state_toast, "Loaded slot %d", state_slot);
+                    fprintf(stderr, "[state] loaded slot %d (%s, frame %llu, PC %08X)\n",
+                            state_slot, state_path, (unsigned long long)s->frames, s->master.pc);
+                } else {
+                    snprintf(state_toast, sizeof state_toast, "Load failed");
+                    fprintf(stderr, "[state] load slot %d failed: %s\n", state_slot, state_err);
+                }
+            }
+            state_toast_until = SDL_GetTicks64() + 2500;
+            title_mark = 0;
+            pending_state_op = 0;
+        }
+
+        if (advanced && !fast_mode && !step_one)
             field_deadline = saturn_next_field_deadline(field_deadline, present_end,
                 (uint64_t)(pace_period * (double)perf_freq + 0.5));
         else if (advanced)
@@ -1275,24 +1847,38 @@ int main(int argc, char **argv)
 
         if (paused && !step_one) SDL_Delay(8);
 
-        if (!headless && (!title_mark || present_end - title_mark >= perf_freq / 4u)) {
+        /* Updating the Win32 window title forces a non-client redraw that drops
+         * Windows DirectFlip on Intel Vulkan WSI and stalls vkAcquireNextImageKHR
+         * by 30-570 ms every tick. Skip title updates in fullscreen (where no
+         * title bar is visible) and throttle windowed updates to 1 Hz. */
+        if (!headless && !settings.fullscreen &&
+            (!title_mark || present_end - title_mark >= perf_freq)) {
             title_mark = present_end;
             sh2 *c = present_hz?&g_picture.master:&s->master;
             char title[320];
             snprintf(title, sizeof(title),
-                     "SaturnRecomp - %s | %.1f/%.2f fps | %dx%d | frame %llu | PC %08X | %llu instr | %s%s",
+                     "SaturnRecomp%s - %s | %.1f/%.2f fps | %dx%d | frame %llu | PC %08X | %llu instr | %s%s",
+                     sh2_aot_enabled() ? " [AOT]" : "",
                      bios_boot ? "BIOS boot (disc inserted)" : g.name,
                      cur_fps, 1.0 / field_secs, g_texw, g_texh,
                      (unsigned long long)frame, c->pc,
                      (unsigned long long)c->cycles,
                      c->halted ? "HALTED: " : (paused ? "paused" : "running"),
                      c->halted ? c->fault : "");
-            if(present_hz) {
+            if (state_toast[0] && SDL_GetTicks64() < state_toast_until) {
+                size_t used = strlen(title);
+                snprintf(title + used, sizeof title - used, " | %s", state_toast);
+            }
+            if (fast_forward) {
+                size_t used = strlen(title);
+                snprintf(title + used, sizeof title - used, " | FF [F4]");
+            }
+            if(present_hz && !fast_forward) {
                 size_t used=strlen(title);
                 snprintf(title+used,sizeof(title)-used," | interp %.1f/%u Hz [F2]",presentation_fps,present_hz);
             }
-            if(use_vk && !present_hz) {
-                size_t used=strlen(title);snprintf(title+used,sizeof title-used," | F1: Settings | F2: %d Hz interpolation",settings.target_hz);
+            if(use_vk && !present_hz && !fast_forward) {
+                size_t used=strlen(title);snprintf(title+used,sizeof title-used," | F1: Settings | F4: FF | F5/F7: State %d",state_slot);
             }
             SDL_SetWindowTitle(win, title);
         }
@@ -1326,8 +1912,13 @@ int main(int argc, char **argv)
      * cannot distinguish a full run from an early window/renderer exit. */
     fprintf(stderr, "[runtime] fields %llu cycles %llu\n",
             (unsigned long long)s->frames, (unsigned long long)s->master.cycles);
+    if (sh2_aot_num_modules() > 0) sh2_aot_report(s, stderr);
     saturn_report_trace(s, stdout);
 
+    if (bup_path[0] && !bup_raw) {
+        save_bup_atomic(s, bup_path);
+    }
+    if (g_pad) { SDL_GameControllerClose(g_pad); g_pad = NULL; }
     if (audio_dev) SDL_CloseAudioDevice(audio_dev);
     diagnostics_close(&diagnostics);
     saturn_vk_destroy(vk);

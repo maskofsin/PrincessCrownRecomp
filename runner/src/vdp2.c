@@ -16,11 +16,196 @@
 #include <stdio.h>
 
 #define VR(off)   (s->vdp2_reg[(off) >> 1])
+#ifdef __3DS__
+#define VDP2_NOINLINE __attribute__((noinline))
+#else
+#define VDP2_NOINLINE
+#endif
 
-static uint16_t vram16(saturn *s, uint32_t a)
+static inline uint16_t vram16(const saturn *s, uint32_t a)
 {
-    a &= (VDP2_VRAM_SZ - 2);
-    return (uint16_t)((s->vdp2_vram[a] << 8) | s->vdp2_vram[a + 1]);
+    a &= (VDP2_VRAM_SZ - 2u);
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    uint16_t v;
+    memcpy(&v, s->vdp2_vram + a, 2u);
+    return __builtin_bswap16(v);
+#else
+    return (uint16_t)((s->vdp2_vram[a] << 8) | s->vdp2_vram[a + 1u]);
+#endif
+}
+
+int      g_vdp2_last_fast  = 0;
+uint32_t g_vdp2_bg565_hits = 0;
+
+/* ---- Multi-frame pre-sprite RGB565 background cache (works with cc_any=1 &
+ *      multi-core work-stealing!). Re-hashes only dirty 4 KB VRAM pages. ---- */
+#define BG565_MAX_W 512
+#define BG565_MAX_H 256
+#define BG565_PIX   (BG565_MAX_W * BG565_MAX_H)
+typedef struct {
+    uint16_t *c0, *c1;
+    uint8_t  *k0, *k1, *l0, *l1, *cc0;
+    uint8_t   line_cc[BG565_MAX_H];
+    uint64_t  page_hash[128];
+    uint64_t  cram_bank_hash[32];
+    uint64_t  cram_epoch;
+    unsigned  cram_mode;
+    uint32_t  cram_mask;      /* 32-bit mask of 64-entry CRAM banks read by BG layers */
+    volatile uint32_t fill_cram_mask;
+    uint64_t  cram_sig;
+    int       page_hash_init;
+    const saturn *owner;
+    uint64_t  sig;
+    int       w, h, cc_any;
+    int       ready;     /* 1 = cache holds a complete valid pre-sprite frame */
+    int       use;       /* 1 = current frame is a cache HIT (workers read) */
+    int       fill;      /* 1 = current frame is populating cache (workers write) */
+} bg565_cache_t;
+static bg565_cache_t g_bg565;
+
+static uint64_t hash_vram_4k(const uint8_t *p)
+{
+    uint64_t h = 14695981039346656037ULL;
+    const uint32_t *w = (const uint32_t *)p;
+    for (int i = 0; i < 1024; i += 4) {
+        h ^= (uint64_t)w[i] | ((uint64_t)w[i + 1] << 32);
+        h *= 1099511628211ULL;
+        h ^= (uint64_t)w[i + 2] | ((uint64_t)w[i + 3] << 32);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static int bg565_ensure_alloc(void)
+{
+    if (g_bg565.c0) return 1;
+    uint8_t *mem = (uint8_t *)malloc((size_t)BG565_PIX * (2u + 2u + 1u + 1u + 1u + 1u + 1u));
+    if (!mem) return 0;
+    g_bg565.c0  = (uint16_t *)mem;                         mem += BG565_PIX * 2u;
+    g_bg565.c1  = (uint16_t *)mem;                         mem += BG565_PIX * 2u;
+    g_bg565.k0  = mem;                                     mem += BG565_PIX;
+    g_bg565.k1  = mem;                                     mem += BG565_PIX;
+    g_bg565.l0  = mem;                                     mem += BG565_PIX;
+    g_bg565.l1  = mem;                                     mem += BG565_PIX;
+    g_bg565.cc0 = mem;
+    return 1;
+}
+
+static uint32_t cram_lut[2048];
+static uint16_t cram_lut565[2048];
+static uint8_t  cram_msb_lut[2048];
+
+static uint64_t hash_cram_bank(int bank)
+{
+    uint64_t h = 14695981039346656037ULL;
+    const uint16_t *p = &cram_lut565[bank * 64];
+    const uint8_t  *m = &cram_msb_lut[bank * 64];
+    for (int i = 0; i < 64; i += 4) {
+        uint64_t v = (uint64_t)p[i] | ((uint64_t)p[i + 1] << 16) |
+                     ((uint64_t)p[i + 2] << 32) | ((uint64_t)p[i + 3] << 48);
+        h ^= v; h *= 1099511628211ULL;
+        uint32_t mv = (uint32_t)m[i] | ((uint32_t)m[i + 1] << 1) |
+                      ((uint32_t)m[i + 2] << 2) | ((uint32_t)m[i + 3] << 3);
+        h ^= mv; h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static uint64_t compute_bg_cram_sig(uint32_t mask)
+{
+    uint64_t h = 14695981039346656037ULL;
+    while (mask) {
+        unsigned b = (unsigned)__builtin_ctz(mask);
+        mask &= mask - 1u;
+        h ^= g_bg565.cram_bank_hash[b];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+static const saturn *cram_lut_owner = NULL;
+static uint64_t cram_lut_epoch = ~0ULL;
+static unsigned cram_lut_mode  = ~0u;
+
+static inline uint16_t argb_to_rgb565(uint32_t p)
+{
+    return (uint16_t)(((p >> 8) & 0xF800u) |
+                      ((p >> 5) & 0x07E0u) |
+                      ((p >> 3) & 0x001Fu));
+}
+
+static inline uint16_t rgb555_to_rgb565(uint16_t p)
+{
+    uint32_t r = p & 0x1Fu, g = (p >> 5) & 0x1Fu, b = (p >> 10) & 0x1Fu;
+    return (uint16_t)((r << 11) | (g << 6) | ((g >> 4) << 5) | b);
+}
+
+static inline uint16_t cc_blend565(uint16_t top, uint16_t btm, unsigned topw, int add)
+{
+    if (__builtin_expect(!add, 1)) {
+        /* 32-bit SWAR RGB565 ratio blend: packs G|R|B with >=10-bit gaps so
+         * (t * w + b * (32 - w)) >> 5 never overflows between channels! */
+        uint32_t t32 = ((uint32_t)top | ((uint32_t)top << 16)) & 0x07E0F81Fu;
+        uint32_t b32 = ((uint32_t)btm | ((uint32_t)btm << 16)) & 0x07E0F81Fu;
+        uint32_t m   = ((t32 * topw + b32 * (32u - topw)) >> 5) & 0x07E0F81Fu;
+        return (uint16_t)(m | (m >> 16));
+    }
+    unsigned r = ((top >> 11) & 31u) + ((btm >> 11) & 31u);
+    unsigned g = ((top >>  5) & 63u) + ((btm >>  5) & 63u);
+    unsigned b = ( top        & 31u) + ( btm        & 31u);
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (b > 31u) b = 31u;
+    return (uint16_t)((r << 11) | (g << 5) | b);
+}
+
+static inline uint16_t apply_offset565(uint16_t col, int dr, int dg, int db)
+{
+    if (!dr && !dg && !db) return col;
+    int r = (int)((col >> 8) & 0xF8u); r |= r >> 5; r += dr;
+    int g = (int)((col >> 3) & 0xFCu); g |= g >> 6; g += dg;
+    int b = (int)((col << 3) & 0xF8u); b |= b >> 5; b += db;
+    if (r < 0) r = 0; else if (r > 255) r = 255;
+    if (g < 0) g = 0; else if (g > 255) g = 255;
+    if (b < 0) b = 0; else if (b > 255) b = 255;
+    return (uint16_t)((((unsigned)r & 0xF8u) << 8) |
+                      (((unsigned)g & 0xFCu) << 3) |
+                       ((unsigned)b >> 3));
+}
+
+static void cram_lut_refresh(const saturn *s)
+{
+    unsigned mode = (VR(0x0E) >> 12) & 3u;
+    if (s->cram_epoch != 0 && cram_lut_owner == s &&
+        cram_lut_epoch == s->cram_epoch && cram_lut_mode == mode) {
+        return;
+    }
+    if (mode == 2u) {
+        for (uint32_t i = 0; i < 1024u; i++) {
+            uint32_t o = i * 4u;
+            uint32_t col = 0xFF000000u | ((uint32_t)s->cram[o + 3u] << 16) |
+                           ((uint32_t)s->cram[o + 2u] << 8) | s->cram[o + 1u];
+            uint16_t c565 = argb_to_rgb565(col);
+            uint8_t msb = (uint8_t)((s->cram[o] >> 7) & 1u);
+            cram_lut[i] = cram_lut[i + 1024u] = col;
+            cram_lut565[i] = cram_lut565[i + 1024u] = c565;
+            cram_msb_lut[i] = cram_msb_lut[i + 1024u] = msb;
+        }
+    } else {
+        uint32_t cmask = (mode == 0u) ? 0x7FEu : 0xFFEu;
+        for (uint32_t i = 0; i < 2048u; i++) {
+            uint32_t oc = (i * 2u) & cmask;
+            uint16_t c = (uint16_t)((s->cram[oc] << 8) | s->cram[oc + 1u]);
+            uint32_t r = c & 0x1Fu, g = (c >> 5) & 0x1Fu, b = (c >> 10) & 0x1Fu;
+            cram_lut[i] = 0xFF000000u | (((r << 3) | (r >> 2)) << 16)
+                                      | (((g << 3) | (g >> 2)) << 8)
+                                      |  ((b << 3) | (b >> 2));
+            cram_lut565[i] = (uint16_t)((r << 11) | (g << 6) | ((g >> 4) << 5) | b);
+            cram_msb_lut[i] = (uint8_t)((s->cram[(i * 2u) & 0xFFEu] >> 7) & 1u);
+        }
+    }
+    cram_lut_owner = s;
+    cram_lut_epoch = s->cram_epoch;
+    cram_lut_mode  = mode;
 }
 
 /* Colour RAM lookup. RAMCTL bits 13-12 pick the mode: 0/1 are RGB555 tables of
@@ -64,7 +249,7 @@ static int cram_msb(saturn *s, uint32_t index)
 
 /* btm + (top - btm) * topw / 32, per channel (Ymir Color888CompositeRatio).
  * topw 31 is (nearly) opaque top, 0 is (nearly) pure bottom. */
-static uint32_t cc_blend(uint32_t top, uint32_t btm, unsigned topw, int add)
+static inline uint32_t cc_blend(uint32_t top, uint32_t btm, unsigned topw, int add)
 {
     uint32_t r, g, b;
     if (add) {
@@ -182,9 +367,9 @@ static void interp_scroll(saturn *s, int n, int32_t *fx, int32_t *fy)
 }
 
 static uint32_t vram32(saturn *s, uint32_t a);
-static void line_scroll_build(saturn *s, int n, nbg_cfg *c);
+static void line_scroll_build(saturn *s, int n, nbg_cfg *c, int write_tables);
 
-static void decode_nbg(saturn *s, int n, nbg_cfg *c)
+static void decode_nbg_ex(saturn *s, int n, nbg_cfg *c, int build_ls)
 {
     uint16_t bgon   = VR(0x20);
     uint16_t chctla = VR(0x28);
@@ -305,10 +490,15 @@ static void decode_nbg(saturn *s, int n, nbg_cfg *c)
         }
         if (c->zoom_h <= 0) c->zoom_h = 0x100;
         if (c->zoom_v <= 0) c->zoom_v = 0x100;
-        interp_scroll(s, n, &c->scroll_fx, &c->scroll_fy);
+        if (build_ls) interp_scroll(s, n, &c->scroll_fx, &c->scroll_fy);
     }
 
-    line_scroll_build(s, n, c);
+    line_scroll_build(s, n, c, build_ls);
+}
+
+static void decode_nbg(saturn *s, int n, nbg_cfg *c)
+{
+    decode_nbg_ex(s, n, c, 1);
 }
 
 /* ---- VDP2 line scroll (SCRCTL 0x9A, LSTA0 0xA0/0xA2, LSTA1 0xA4/0xA6) ----
@@ -342,7 +532,7 @@ static int32_t ls_tab_x[2][LS_MAXLINES];
 static int32_t ls_tab_y[2][LS_MAXLINES];
 static int32_t ls_tab_z[2][LS_MAXLINES];   /* per-line horizontal zoom */
 
-static void line_scroll_build(saturn *s, int n, nbg_cfg *c)
+static void line_scroll_build(saturn *s, int n, nbg_cfg *c, int write_tables)
 {
     uint16_t scrctl;
     unsigned sh, vcsc, lscx, lscy, lzmx, lss;
@@ -361,6 +551,14 @@ static void line_scroll_build(saturn *s, int n, nbg_cfg *c)
     lss  = (scrctl >> (sh + 4)) & 3u;
     (void)vcsc;                          /* vertical CELL scroll: separate table */
     if (!lscx && !lscy && !lzmx) return;
+
+    if (!write_tables) {
+        c->ls_x = ls_tab_x[n];
+        c->ls_y = ls_tab_y[n];
+        c->ls_z = ls_tab_z[n];
+        c->lsc_on = 1;
+        return;
+    }
 
     /* LSTAnU bits 2-0 -> address bits 19-17; LSTAnL bits 15-1 -> bits 16-2. */
     {
@@ -409,7 +607,7 @@ static void line_scroll_build(saturn *s, int n, nbg_cfg *c)
 }
 
 /* Sample one pixel of a bitmap layer. Returns 0 if transparent. */
-static uint32_t bitmap_pixel(saturn *s, nbg_cfg *c, int x, int y, int *opaque)
+static VDP2_NOINLINE uint32_t bitmap_pixel(saturn *s, nbg_cfg *c, int x, int y, int *opaque)
 {
     uint32_t off;
     *opaque = 0;
@@ -514,9 +712,13 @@ static uint32_t bitmap_pixel(saturn *s, nbg_cfg *c, int x, int y, int *opaque)
  * attributed to them in a single A/B run. */
 static int vdp2_opts_off(void)
 {
+#ifdef __3DS__
+    return 0;
+#else
     static int v = -1;
     if (v < 0) v = getenv("SATURN_NOVDP2OPT") != NULL;
     return v;
+#endif
 }
 
 static int bitmap8_visible(saturn *s, const nbg_cfg *c, int w, int h)
@@ -542,6 +744,7 @@ static uint32_t back_colour(saturn *s, int y)
 {
     uint16_t bktau = VR(0xAC), bktal = VR(0xAE);
     uint32_t addr  = ((((uint32_t)bktau & 7u) << 16) | bktal) * 2u;
+#ifndef __3DS__
     /* Diagnostic override, resolved ONCE: this ran per PIXEL, and getenv on
      * Windows walks the environment block -- 71,680 scans per frame made the
      * compositor cost 1.1e9 cycles a frame on its own. */
@@ -551,6 +754,7 @@ static uint32_t back_colour(saturn *s, int y)
         forced = e ? (0xFF000000u | (uint32_t)strtoul(e, NULL, 0)) : 0xFFFFFFFEu;
     }
     if (forced != 0xFFFFFFFEu) return forced;
+#endif
     if (bktau & 0x8000) addr += (uint32_t)y * 2u;      /* per-line table */
     return rgb555(vram16(s, addr));
 }
@@ -588,7 +792,7 @@ static void winset_decode(winset *ws, unsigned byte, int has_sw)
 /* Per-line window mask. `sp_win` is the sprite layer's own window bit for this
  * line (the shadow/sprite-window MSB of each sprite pixel), used only when a
  * set selects the sprite window as a source; NULL when it is not available. */
-static void win_calc(saturn *s, const winset *ws, int y, int w,
+static VDP2_NOINLINE void win_calc(saturn *s, const winset *ws, int y, int w,
                      const uint8_t *sp_win, uint8_t *out)
 {
     int i, x;
@@ -743,6 +947,8 @@ typedef struct {
     unsigned planew_sh;          /* log2 of pages per plane row (0 or 1)   */
     unsigned page_step;          /* bytes per page, cell size folded in    */
     unsigned pn_step;            /* bytes per pattern name (2 or 4)        */
+    unsigned page_step_sh;       /* log2(page_step): 11..14                */
+    unsigned pn_step_sh;         /* log2(pn_step): 1 or 2                  */
     unsigned cellbytes;          /* bytes per 8x8 character sub-block      */
     unsigned cellsz_sh;          /* log2 of cellsz (0 or 1)                */
     unsigned bmw_mask, bmh_mask;
@@ -863,8 +1069,10 @@ static void cell_prep(cell_cfg *c)
 
     /* (one_word ? 0x2000 : 0x4000) / (cellsz == 2 ? 4 : 1). The division is
      * exact, so folding it into the constant is the same number. */
-    c->page_step = (c->one_word ? 0x2000u : 0x4000u) >> (c->cellsz_sh * 2u);
-    c->pn_step   = c->one_word ? 2u : 4u;
+    c->page_step    = (c->one_word ? 0x2000u : 0x4000u) >> (c->cellsz_sh * 2u);
+    c->pn_step      = c->one_word ? 2u : 4u;
+    c->page_step_sh = (c->one_word ? 13u : 14u) - (c->cellsz_sh * 2u);
+    c->pn_step_sh   = c->one_word ? 1u : 2u;
 
     c->cellbytes = (c->colours == 0) ? 0x20u : (c->colours == 1) ? 0x40u
                  : (c->colours <= 3) ? 0x80u : 0x100u;
@@ -922,7 +1130,7 @@ static void cell_decode_one_word(const cell_cfg *c, uint16_t t1,
     }
 }
 
-static uint32_t cell_pixel(saturn *s, cell_cfg *c, int x, int y,
+static VDP2_NOINLINE uint32_t cell_pixel(saturn *s, cell_cfg *c, int x, int y,
                            int *opaque)
 {
     unsigned px, py, pagei;
@@ -1267,11 +1475,13 @@ static void decode_cell_nbg(saturn *s, int n, cell_cfg *c)
         c->bmpal = (unsigned)((bmpna >> (n * 8)) & 7u);
         c->bmbase = (uint32_t)((VR(0x3C) >> (n * 4)) & 7u) * 0x20000u;
     }
+#ifndef __3DS__
     if (n == 2 && getenv("SATURN_N2")) {      /* "colours,cellsz" */
         unsigned a = 0, b = 1;
         sscanf(getenv("SATURN_N2"), "%u,%u", &a, &b);
         c->colours = a; c->cellsz = (int)b;
     }
+#endif
     c->pnc = VR(0x30 + n * 2);
 
     ab = VR(0x40 + n * 4);
@@ -1357,7 +1567,7 @@ static uint32_t vram32(saturn *s, uint32_t a)
            ((uint32_t)s->vdp2_vram[a+2] << 8) | s->vdp2_vram[a+3];
 }
 
-static void rot_decode(saturn *s, rotp *r)
+static VDP2_NOINLINE void rot_decode(saturn *s, rotp *r)
 {
     /* The table ignores RPTA bit 6 (bit 7 after the address shift), matching
      * Ymir's commonRotParams.baseAddress & 0xFFF7C. */
@@ -1412,7 +1622,7 @@ static void rot_decode(saturn *s, rotp *r)
 /* Ymir VDP2FetchRotationCoefficient: a coefficient may scale either or both
  * axes, replace Xp, or make the rotation pixel transparent. A per-line table
  * is fetched even when no VRAM bank is assigned to per-dot coefficients. */
-static void rot_coefficient(saturn *s, const rotp *r, uint32_t ka,
+static VDP2_NOINLINE void rot_coefficient(saturn *s, const rotp *r, uint32_t ka,
                             int32_t *value, uint8_t *transparent)
 {
     uint32_t addr = (ka >> 10) << (r->coeff_word ? 1u : 2u);
@@ -1437,7 +1647,7 @@ static void rot_coefficient(saturn *s, const rotp *r, uint32_t ka,
 
 /* RBG0, drawn from rotation plane A's map registers WITH the rotation
  * transform applied (see rot_decode and rp.present below). */
-static void decode_cell_rbg0(saturn *s, cell_cfg *c)
+static VDP2_NOINLINE void decode_cell_rbg0(saturn *s, cell_cfg *c)
 {
     uint16_t chctlb = VR(0x2A);
     uint16_t mpofr  = VR(0x3E);
@@ -1540,10 +1750,124 @@ void vdp2_cell_debug(saturn *s, int layer, int x, int y)
     }
 }
 
-void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
+void vdp2_prepare_frame(saturn *s)
 {
+    nbg_cfg tmp;
+    cram_lut_refresh(s);
+    decode_nbg_ex(s, 0, &tmp, 1);
+    decode_nbg_ex(s, 1, &tmp, 1);
+
+    /* Update incremental 4 KB VDP2 VRAM page hashes & evaluate RGB565 BG cache. */
+    g_bg565.use  = 0;
+    g_bg565.fill = 0;
+    int dw = 320, dh = 224;
+    vdp2_display_size(s, &dw, &dh);
+    if (s->vdp2_vram_epoch == 0 || s->cram_epoch == 0 ||
+        dw <= 0 || dh <= 0 || dw > BG565_MAX_W || dh > BG565_MAX_H) {
+        g_bg565.ready = 0;
+        return;
+    }
+#ifdef __3DS__
+    if (s != g_vdp2_snap_ptr_3ds) {
+        g_vdp2_bg_dirty_4k[0] |= g_vdp2_dirty_4k[0];
+        g_vdp2_bg_dirty_4k[1] |= g_vdp2_dirty_4k[1];
+        g_vdp2_dirty_4k[0] = g_vdp2_dirty_4k[1] = 0;
+    }
+#else
+    g_vdp2_bg_dirty_4k[0] |= g_vdp2_dirty_4k[0];
+    g_vdp2_bg_dirty_4k[1] |= g_vdp2_dirty_4k[1];
+    g_vdp2_dirty_4k[0] = g_vdp2_dirty_4k[1] = 0;
+#endif
+    uint64_t d0 = g_vdp2_bg_dirty_4k[0];
+    uint64_t d1 = g_vdp2_bg_dirty_4k[1];
+    g_vdp2_bg_dirty_4k[0] = g_vdp2_bg_dirty_4k[1] = 0;
+    if (!g_bg565.page_hash_init || g_bg565.owner != s) {
+        d0 = ~0ULL; d1 = ~0ULL;
+        g_bg565.owner = s;
+        g_bg565.page_hash_init = 1;
+        g_bg565.cram_epoch = ~0ULL;
+        g_bg565.cram_mode  = ~0u;
+        g_bg565.ready = 0;
+    }
+    while (d0) {
+        unsigned pg = (unsigned)__builtin_ctzll(d0);
+        d0 &= d0 - 1ULL;
+        g_bg565.page_hash[pg] = hash_vram_4k(s->vdp2_vram + ((size_t)pg << 12));
+    }
+    while (d1) {
+        unsigned pg = 64u + (unsigned)__builtin_ctzll(d1);
+        d1 &= d1 - 1ULL;
+        g_bg565.page_hash[pg] = hash_vram_4k(s->vdp2_vram + ((size_t)pg << 12));
+    }
+    {
+        unsigned cmode = (VR(0x0E) >> 12) & 3u;
+        if (g_bg565.cram_epoch != s->cram_epoch || g_bg565.cram_mode != cmode) {
+            for (int b = 0; b < 32; b++)
+                g_bg565.cram_bank_hash[b] = hash_cram_bank(b);
+            g_bg565.cram_epoch = s->cram_epoch;
+            g_bg565.cram_mode  = cmode;
+        }
+    }
+
+    uint64_t sig = 14695981039346656037ULL;
+    #define BGH(x_) do { sig ^= (uint64_t)(x_); sig *= 1099511628211ULL; } while (0)
+    for (int p = 0; p < 128; p++) BGH(g_bg565.page_hash[p]);
+    BGH((unsigned)dw); BGH((unsigned)dh);
+    BGH((s->layer_mask ? s->layer_mask : 0x3Fu) & 0x1Fu);
+    /* Skip TVSTAT (0x04), sprite-only regs (SPCTL/SDCTL 0xE0..0xE2, PRISA..D
+     * 0xF0..0xF6), color-calc ratios (0x100..0x10E), and color offsets A/B
+     * (0x110..0x11E): g_bg565 caches pre-sprite, pre-blend, pre-offset BG!
+     * Per-bank CRAM hashing (below) ignores sprite-only palette animations too! */
+    for (unsigned q = 0; q < (0x100u >> 1); q++) {
+        if (q == (0x04u >> 1) || q == (0xE0u >> 1) || q == (0xE2u >> 1) ||
+            (q >= (0xF0u >> 1) && q <= (0xF6u >> 1))) continue;
+        BGH(s->vdp2_reg[q]);
+    }
+    #undef BGH
+
+    int cc_any = (s->vdp2_reg[0xEC >> 1] & 0x005Fu) != 0;
+    if (g_bg565.ready && g_bg565.sig == sig &&
+        g_bg565.w == dw && g_bg565.h == dh && g_bg565.cc_any == cc_any &&
+        compute_bg_cram_sig(g_bg565.cram_mask) == g_bg565.cram_sig) {
+        g_bg565.use = 1;
+        g_vdp2_bg565_hits++;
+    } else if (bg565_ensure_alloc()) {
+        g_bg565.ready          = 0;
+        g_bg565.sig            = sig;
+        g_bg565.w              = dw;
+        g_bg565.h              = dh;
+        g_bg565.cc_any         = cc_any;
+        g_bg565.fill_cram_mask = 0u;
+        g_bg565.fill           = 1;
+    }
+}
+
+void vdp2_finish_frame(void)
+{
+    if (g_bg565.fill && !g_bg565.use) {
+        g_bg565.cram_mask = g_bg565.fill_cram_mask;
+        g_bg565.cram_sig  = compute_bg_cram_sig(g_bg565.cram_mask);
+        g_bg565.ready = 1;
+        g_bg565.fill  = 0;
+    }
+}
+
+static int vdp2_render_core(saturn *s, uint32_t *out, uint16_t *out565, int dst_stride,
+                            int w, int h, int force_on, int y0, int y1, int prepared,
+                            volatile int *work_y, int strip_h, volatile int *preempt)
+{
+    if (!work_y) {
+        if (y0 < 0) y0 = 0;
+        if (y1 > h) y1 = h;
+        if (y0 >= y1) return 0;
+    } else if (strip_h <= 0) {
+        strip_h = 8;
+    }
+    const int full_frame = (!work_y && y0 == 0 && y1 == h);
+
     nbg_cfg cfg[4];
     cell_cfg ccfg[4], rbg0;
+    if (!prepared) cram_lut_refresh(s);
     /* PRINA/PRINB live at 0xF8/0xFA and PRIR at 0xFC (Ymir vdp2_regs.hpp);
      * 0xE0/0xE2 are SPCTL/SDCTL and 0xE4 is CRAOFA, so every priority this
      * renderer ever used was read from an unrelated register. Sprite pixels
@@ -1564,6 +1888,11 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
      * composited dot on the first render at or after `cycle`.  This is kept
      * cycle-gated because the ordinary renderer is called once per field and a
      * free-running pixel trace makes the timing-sensitive evidence unreadable. */
+#ifdef __3DS__
+    const int pixeldbg_fire = 0;
+    const int pixeldbg_x = -1, pixeldbg_y = -1;
+    int pixeldbg_done = 1; (void)pixeldbg_done;
+#else
     static int pixeldbg_init;
     static int pixeldbg_done;
     static unsigned long long pixeldbg_cycle;
@@ -1575,6 +1904,7 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
     }
     const int pixeldbg_fire = !pixeldbg_done && pixeldbg_x >= 0 && pixeldbg_y >= 0 &&
                               s->master.cycles >= pixeldbg_cycle;
+#endif
     /* SFPRMD (0x1800EA) -- Special Priority Mode, 2 bits per layer:
      *   0 = per screen     the layer's PRINx priority, as-is
      *   1 = per character  the pattern's PR flag REPLACES the priority's LSB
@@ -1613,6 +1943,7 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
     sp_ccr_tab[2] = VR(0x102) & 0x1F; sp_ccr_tab[3] = (VR(0x102) >> 8) & 0x1F;
     sp_ccr_tab[4] = VR(0x104) & 0x1F; sp_ccr_tab[5] = (VR(0x104) >> 8) & 0x1F;
     sp_ccr_tab[6] = VR(0x106) & 0x1F; sp_ccr_tab[7] = (VR(0x106) >> 8) & 0x1F;
+#ifndef __3DS__
     {
         /* SATURN_SPDBG=N: repeat the print every N frames. The priority
          * registers are reprogrammed per screen, so one print at boot only
@@ -1638,11 +1969,18 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
         }
         nth++;
     }
+#endif
     /* Frame interpolation: on the field that would otherwise re-show the same
      * VDP1 output, the sprite layer is read from the synthesized midpoint
      * instead. The real framebuffers are untouched either way. */
+#ifdef __3DS__
+    const uint8_t *fb = (g_vdp1_fb_snap_3ds && s == g_vdp2_snap_ptr_3ds)
+                      ? g_vdp1_fb_snap_3ds
+                      : VDP1_FB_PTR(s, s->fb_draw ^ 1);
+#else
     const uint8_t *fb = (s->vdp1_show_interp && s->vdp1_interp_ready)
                       ? s->vdp1_interp_fb : s->vdp1_fb[s->fb_draw ^ 1];
+#endif
     /* Mesh flags for the SAME framebuffer the sprite layer is read from. */
     const uint8_t *meshfb = (s->vdp1_show_interp && s->vdp1_interp_ready)
                           ? s->vdp1_interp_mesh : s->vdp1_meshfb[s->fb_draw ^ 1];
@@ -1652,6 +1990,9 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
      * 32=sprites. Lets a single layer be isolated to see what it actually
      * draws. `layer_lock` lets the caller drive the mask instead -- that is how
      * the window's layer-dump hotkey renders the same instant six ways. */
+#ifdef __3DS__
+    const unsigned layer_mask = s->layer_mask ? s->layer_mask : 0x3Fu;
+#else
     if (!s->layer_lock) {
         static int resolved;
         static unsigned from_env = 0x3Fu;
@@ -1662,7 +2003,9 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
         }
         s->layer_mask = from_env;
     }
-    for (int n = 0; n < 4; n++) decode_nbg(s, n, &cfg[n]);
+    const unsigned layer_mask = s->layer_mask;
+#endif
+    for (int n = 0; n < 4; n++) decode_nbg_ex(s, n, &cfg[n], !prepared);
     for (int n = 0; n < 4; n++) decode_cell_nbg(s, n, &ccfg[n]);
     /* Line screen scroll belongs to the NBG, independent of whether its
      * source is a bitmap or character cells.  The table was decoded only into
@@ -1735,12 +2078,12 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
     struct { int rot; int n; int pass; } ord[5];
     int nord = 0;
     if (enabled || force_on) {
-        if (rbg0.enabled && prio_r0 != 0 && (s->layer_mask & 0x10u)) {
+        if (rbg0.enabled && prio_r0 != 0 && (layer_mask & 0x10u)) {
             ord[nord].rot = 1; ord[nord].n = 4; ord[nord].pass = prio_r0; nord++;
         }
         for (int n = 0; n < 4; n++) {
             if (!cfg[n].enabled || prio[n] == 0) continue;
-            if (!(s->layer_mask & (1u << n))) continue;
+            if (!(layer_mask & (1u << n))) continue;
             if (!bitmap8_visible(s, &cfg[n], w, h)) continue;
             ord[nord].rot = 0; ord[nord].n = n; ord[nord].pass = prio[n]; nord++;
         }
@@ -1760,10 +2103,25 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
     #define SORT_KEY(lyr, pri) \
         ((uint8_t)(((unsigned)(pri) << 3) | (unsigned)(ymir_lyr[(lyr)] ^ 7u)))
 
+    /* Sort background layers in ascending SORT_KEY order so lowest-priority
+     * layers write directly over backc without redundant k1/l1/c1 shifts,
+     * and higher layers whose key > max_k_drawn skip per-pixel comparisons. */
+    for (int a = 1; a < nord; a++) {
+        for (int b = a; b > 0; b--) {
+            uint8_t kb  = SORT_KEY(ord[b].n, ord[b].pass);
+            uint8_t kb1 = SORT_KEY(ord[b - 1].n, ord[b - 1].pass);
+            if (kb < kb1) {
+                int tr = ord[b].rot, tn = ord[b].n, tp = ord[b].pass;
+                ord[b] = ord[b - 1];
+                ord[b - 1].rot = tr; ord[b - 1].n = tn; ord[b - 1].pass = tp;
+            } else break;
+        }
+    }
+
     /* Sprite colour-calculation condition: SPCTL fields, constant per frame. */
     const unsigned sp_cond = (VR(0xE0) >> 12) & 3u;
     const unsigned sp_nval = (VR(0xE0) >> 8) & 7u;
-    const int      sp_on   = (s->layer_mask & 0x20u) != 0;
+    const int      sp_on   = (layer_mask & 0x20u) != 0;
     /* Per sprite type: the colour-data mask, and where the priority and
      * colour-calculation-ratio INDICES sit in the framebuffer word. A shift of
      * -1 means the type has no such field, which resolves to index 0. Types
@@ -1799,8 +2157,12 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
     const unsigned sp_shadow_val = (1u << sptab[sptype].dbits) - 2u;
     const int      sp_has_sw     = sptab[sptype].has_sw;
     /* SPCTL bit 4: the sprite MSB means "window", not "shadow". */
+#ifdef __3DS__
+    const int      sp_trans_cd   = 0;
+#else
     static int sp_trans_cd = -1;
     if (sp_trans_cd < 0) sp_trans_cd = getenv("SATURN_SPTRANS") ? 1 : 0;
+#endif
     const int      sp_use_win    = (VR(0xE0) >> 4) & 1;
     const int      sp_win_en     = (VR(0xD4) >> 13) & 1;   /* WCTLC */
     const int      sp_win_inv    = (VR(0xD4) >> 12) & 1;
@@ -1842,23 +2204,21 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
      * never drawn" from "the sprite was drawn and then buried", and it costs
      * one increment per pixel. */
     unsigned long long win[8] = {0,0,0,0,0,0,0,0};   /* 0-3 NBG, 4 RBG0, 5 back, 6 sprite, 7 sprite-lost */
+#ifdef __3DS__
+    const int spdbg_on = 0;
+#else
     const int spdbg_on = getenv("SATURN_SPDBG") != NULL;
+#endif
 
-    /* Per-line scratch. The sprite layer is decoded BEFORE the backgrounds
-     * because a background's window set can select the SPRITE WINDOW as one of
-     * its sources, and that source is the sprite pixel's own MSB. Ymir runs the
-     * same order: VDP2DrawSpriteLayer, VDP2CalcWindows, the BGs, then
-     * VDP2ComposeLine. */
-    static uint8_t  win_bg[5][704], win_sp[704], win_cc[704];
-    static uint8_t  sp_winbit[704], sp_pri[704], sp_spec[704], sp_ratio[704];
-    static uint8_t  sp_msb[704];
-    static uint8_t  mesh_pri[704], mesh_spec[704], mesh_ratio[704], mesh_msb[704];
-    static uint32_t sp_col[704];
-    static uint32_t mesh_col[704];
+    /* Stack-local per-line scratch so disjoint [y0, y1) bands can render
+     * concurrently on Core 2 + Core 1 on New 3DS without any shared writes. */
+    uint8_t  win_bg[5][704], win_sp[704], win_cc[704];
+#ifndef __3DS__
     static uint32_t bg_cache_col[704 * 512];
     static uint8_t  bg_cache_sort[704 * 512], bg_cache_layer[704 * 512];
     static uint64_t bg_cache_sig;
     static int      bg_cache_valid;
+#endif
     enum { SP_NORMAL = 0, SP_SHADOW = 1, SP_TRANSPARENT = 2 };
 
     const int sp_xshift = (w > 512) ? 1 : 0;
@@ -1879,13 +2239,14 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
     if (!wl_cc) memset(win_cc, 0, (size_t)w);
 
     const int novdp2opt = vdp2_opts_off();
-    int bg_cache_eligible = !cc_any && !spdbg_on && !novdp2opt;
+#ifndef __3DS__
+    int bg_cache_eligible = full_frame && !cc_any && !spdbg_on && !novdp2opt;
     for (int n = 0; n < 5; n++) if (wl_bg[n]) bg_cache_eligible = 0;
     uint64_t bg_sig = 1469598103934665603ull;
     if (bg_cache_eligible) {
         #define BG_HASH(v) do { bg_sig ^= (uint64_t)(v); bg_sig *= 1099511628211ull; } while (0)
         BG_HASH(s->vdp2_vram_epoch); BG_HASH(s->cram_epoch);
-        BG_HASH((unsigned)w); BG_HASH((unsigned)h); BG_HASH(s->layer_mask); BG_HASH(force_on);
+        BG_HASH((unsigned)w); BG_HASH((unsigned)h); BG_HASH(layer_mask); BG_HASH(force_on);
         for (unsigned q = 0; q < 0x110u / 2u; q++) {
             if (q == (0x04u >> 1)) continue;
             BG_HASH(s->vdp2_reg[q]);
@@ -1893,19 +2254,1872 @@ void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
         #undef BG_HASH
     }
     const int bg_cache_hit = bg_cache_eligible && bg_cache_valid && bg_cache_sig == bg_sig;
+#else
+    (void)full_frame;
+    const int bg_cache_eligible = 0;
+    const int bg_cache_hit = 0;
+#endif
 
-    /* A normal sprite above every fixed-priority background is the final
-     * pixel whenever colour calculation is disabled.  Sonic's FMV/title
-     * frames put roughly 60% of the screen in VDP1 at priority 6, above two
-     * VDP2 layers; sampling both hidden backgrounds for every one of those
-     * pixels was pure work. */
     uint8_t bg_max_key = SORT_KEY(5, 0);
     for (int k = 0; k < nord; k++) {
         uint8_t key = SORT_KEY(ord[k].n, ord[k].pass);
         if (key > bg_max_key) bg_max_key = key;
     }
 
-    for (int y = 0; y < h; y++) {
+    /* Fast scanline-span compositor: flips loop order from per-pixel layer
+     * calls to layer-by-layer tile spans with L1-resident CRAM LUT, empty-tile
+     * 32-bit zero skips, zoomed cell fast path, rectangular NBG windows, and
+     * incremental RBG0 stepping. */
+#ifdef __3DS__
+    const int has_mesh = 0;
+#else
+    int has_mesh = 0;
+    if (sp_on && !out565) {
+        const uint64_t *m64 = (const uint64_t *)meshfb;
+        size_t rows = (size_t)((h + sp_yshift) >> sp_yshift);
+        if (rows > 256u) rows = 256u;
+        size_t n64 = (rows * 1024u) >> 3;
+        for (size_t q = 0; q < n64; q++) {
+            if (m64[q]) { has_mesh = 1; break; }
+        }
+    }
+#endif
+    int fast_span = !novdp2opt && !pixeldbg_fire && !spdbg_on &&
+                    !cc_ext && !wl_sp && !wl_cc && !mz_on &&
+                    (VR(0xE8) == 0u) && !has_mesh && (w <= 704);
+    for (int n = 0; n < 5; n++) {
+        if (wl_bg[n] && ws_bg[n].en[2]) fast_span = 0; /* sprite-window needs sprite pass first */
+    }
+    if (y0 == 0 && !work_y) g_vdp2_last_fast = fast_span;
+
+    if (prepared && (!fast_span || !out565 || w != g_bg565.w || h != g_bg565.h)) {
+        g_bg565.use = 0;
+        g_bg565.fill = 0;
+    }
+
+    /* Native 16-bit RGB565 fast-span compositor for New 3DS / RGB565 targets:
+     * - Uses 4 KB cram_lut565 + 2.8 KB 16-bit scanline buffers (fits L1D!).
+     * - Lifted dom_first / dom_above 8-dot loops for BOTH 4bpp and 8bpp cells.
+     * - Skips ln_k1/ln_l1/ln_c1/ln_cc0 entirely when !cc_any.
+     * - Zero ARGB->RGB565 conversion in scanline epilogue (4-pixel CC skip!).
+     * - Built-in lock-free work-stealing loop when work_y != NULL. */
+    if (__builtin_expect(fast_span && out565 != NULL, 1)) {
+        uint16_t ln_c0[704], ln_c1[704];
+        uint8_t  ln_k0[704], ln_k1[704], ln_l0[704], ln_l1[704];
+        uint8_t  ln_cc0[704], ln_spr[704];
+        uint8_t  ln_sh_pri[704], ln_sh_sw[704];
+        typedef struct {
+            uint32_t charaddr;
+            uint16_t pal_base;
+            uint8_t  flags;    /* bit 0..1=flip, 2=spb, 3=ccbit, 4=tile_cc */
+            uint8_t  tile_pri;
+        } v2_tile_ent;
+        v2_tile_ent tc[4][66];
+        uint32_t    tc_key[4] = { 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu };
+        uint8_t     tc_any_cc[4] = { 0, 0, 0, 0 };
+        const int   bg565_use  = prepared && g_bg565.use  && (w == g_bg565.w) && (h == g_bg565.h);
+        const int   bg565_fill = prepared && g_bg565.fill && !bg565_use && (w == g_bg565.w) && (h == g_bg565.h);
+        #define VDP2_HAS_ZERO_BYTE(v_) ((((v_) - 0x01010101u) & ~(v_) & 0x80808080u) != 0u)
+        #define VDP2_HAS_ZERO_NIBBLE(v_) ( \
+            ((((v_) & 0xF0F0F0F0u) - 0x10101010u) & ~((v_) & 0xF0F0F0F0u) & 0x80808080u) != 0u || \
+            ((((v_) & 0x0F0F0F0Fu) - 0x01010101u) & ~((v_) & 0x0F0F0F0Fu) & 0x08080808u) != 0u)
+
+        uint8_t  co_nz[7];
+        uint16_t co_lut_r[7][32], co_lut_g[7][64], co_lut_b[7][32];
+        int co_any = 0;
+        for (int q = 0; q < 7; q++) {
+            co_nz[q] = (uint8_t)(co[q][0] || co[q][1] || co[q][2]);
+            if (co_nz[q]) {
+                co_any = 1;
+                int dr = co[q][0], dg = co[q][1], db = co[q][2];
+                for (int i = 0; i < 32; i++) {
+                    int rv = ((i << 3) | (i >> 2)) + dr;
+                    if (rv < 0) rv = 0; else if (rv > 255) rv = 255;
+                    co_lut_r[q][i] = (uint16_t)(((unsigned)rv & 0xF8u) << 8);
+                    int bv = ((i << 3) | (i >> 2)) + db;
+                    if (bv < 0) bv = 0; else if (bv > 255) bv = 255;
+                    co_lut_b[q][i] = (uint16_t)((unsigned)bv >> 3);
+                }
+                for (int i = 0; i < 64; i++) {
+                    int gv = ((i << 2) | (i >> 4)) + dg;
+                    if (gv < 0) gv = 0; else if (gv > 255) gv = 255;
+                    co_lut_g[q][i] = (uint16_t)(((unsigned)gv & 0xFCu) << 3);
+                }
+            }
+        }
+        unsigned cc_mode_tab[5], sf_bank_tab[5];
+        uint16_t sfcode_reg = VR(0x26);
+        uint16_t ccmd_reg   = VR(0xEE);
+        uint16_t sfsel_reg  = VR(0x24);
+        for (int q = 0; q < 5; q++) {
+            cc_mode_tab[q] = (ccmd_reg >> (q * 2)) & 3u;
+            sf_bank_tab[q] = (sfsel_reg >> q) & 1u;
+        }
+        const uint8_t *vram = s->vdp2_vram;
+        const uint8_t bk_key = SORT_KEY(5, 0);
+        uint8_t sp_key_tab[8], sp_pcc_tab[8];
+        for (int q = 0; q < 8; q++) {
+            int sp_p = sp_prio_tab[q];
+            sp_key_tab[q] = (sp_p > 0) ? SORT_KEY(6, sp_p) : 0u;
+            int pcc = 0;
+            if (cc_en[6] && sp_p > 0) {
+                switch (sp_cond) {
+                case 0: pcc = sp_p <= (int)sp_nval; break;
+                case 1: pcc = sp_p == (int)sp_nval; break;
+                case 2: pcc = sp_p >= (int)sp_nval; break;
+                default: pcc = 1; break; /* msb checked dynamically for palette */
+                }
+            }
+            sp_pcc_tab[q] = (uint8_t)pcc;
+        }
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        const int sp_fast_clmd = spclmd && (sp_xshift == 0) && (sptype <= 7u) &&
+                                 !sp_use_win && !sp_trans_cd && (sp_pshift >= 0);
+#else
+        const int sp_fast_clmd = 0;
+#endif
+
+        #define PUSH_LN565(xi, lyr, pri, col, pcc) do { \
+            uint8_t _k = SORT_KEY((lyr), (pri)); \
+            if (_k > ln_k0[(xi)]) { \
+                if (cc_any) { \
+                    ln_k1[(xi)] = ln_k0[(xi)]; ln_l1[(xi)] = ln_l0[(xi)]; ln_c1[(xi)] = ln_c0[(xi)]; \
+                    ln_cc0[(xi)] = (uint8_t)(pcc); \
+                    if (pcc) line_has_cc = 1; \
+                } \
+                ln_k0[(xi)] = _k; ln_l0[(xi)] = (uint8_t)(lyr); ln_c0[(xi)] = (col); \
+            } else if (cc_any && _k > ln_k1[(xi)]) { \
+                ln_k1[(xi)] = _k; ln_l1[(xi)] = (uint8_t)(lyr); ln_c1[(xi)] = (col); \
+            } \
+        } while (0)
+
+        int rows_done = 0;
+        uint32_t loc_cram_mask = 0u;
+        const int ws_limit = (y1 > 0 && y1 < h) ? y1 : h;
+        for (;;) {
+            int sy0, sy1;
+            if (work_y) {
+                if (preempt && *preempt) break;
+                if (ws_limit < h && *work_y >= ws_limit) break;
+                sy0 = __sync_fetch_and_add(work_y, strip_h);
+                if (sy0 >= h) break;
+                sy1 = sy0 + strip_h;
+                if (sy1 > h) sy1 = h;
+                if (sy0 == 0) g_vdp2_last_fast = 1;
+            } else {
+                sy0 = y0; sy1 = y1;
+            }
+            rows_done += (sy1 - sy0);
+
+            for (int y = sy0; y < sy1; y++) {
+                const int sp_line = sp_on && (y >> sp_yshift) < 256;
+                int line_has_shadow = 0;
+                int line_has_cc = 0;
+
+                if (bg565_use) {
+                    /* Fused zero-copy single-pass BG565 + Sprite + Blend/Shadow/Offset
+                     * compositor: reads g_bg565 directly (eliminates 1.29 MB/frame of
+                     * stack memcpy traffic on ARM11!) and skips all k0/l0/c1/cc0 reads
+                     * on transparent sprite blocks! */
+                    size_t row_off = (size_t)y * (size_t)w;
+                    const uint16_t * __restrict bg_c0  = g_bg565.c0  + row_off;
+                    const uint8_t  * __restrict bg_k0  = g_bg565.k0  + row_off;
+                    const uint8_t  * __restrict bg_l0  = g_bg565.l0  + row_off;
+                    const uint16_t * __restrict bg_c1  = g_bg565.c1  + row_off;
+                    const uint8_t  * __restrict bg_k1  = g_bg565.k1  + row_off;
+                    const uint8_t  * __restrict bg_l1  = g_bg565.l1  + row_off;
+                    const uint8_t  * __restrict bg_cc0 = g_bg565.cc0 + row_off;
+                    const int bg_line_cc = cc_any ? (int)g_bg565.line_cc[y] : 0;
+                    uint16_t * __restrict orow16 = out565 + (size_t)y * (size_t)dst_stride;
+
+                    if (!sp_line) {
+                        if (!bg_line_cc && !co_any) {
+                            memcpy(orow16, bg_c0, (size_t)w * sizeof(uint16_t));
+                        } else if (!co_any) {
+                            int x = 0;
+                            for (; x + 3 < w; x += 4) {
+                                uint32_t cc4;
+                                memcpy(&cc4, &bg_cc0[x], 4u);
+                                if (__builtin_expect(cc4 == 0u, 1)) {
+                                    memcpy(&orow16[x], &bg_c0[x], 8u);
+                                } else {
+                                    for (int j = 0; j < 4; j++) {
+                                        int xi = x + j;
+                                        uint16_t col = bg_c0[xi];
+                                        if (bg_cc0[xi]) {
+                                            int rl = cc_second_ratio ? bg_l1[xi] : bg_l0[xi];
+                                            col = cc_blend565(col, bg_c1[xi], cc_topw[rl], cc_add);
+                                        }
+                                        orow16[xi] = col;
+                                    }
+                                }
+                            }
+                            for (; x < w; x++) {
+                                uint16_t col = bg_c0[x];
+                                if (bg_cc0[x]) {
+                                    int rl = cc_second_ratio ? bg_l1[x] : bg_l0[x];
+                                    col = cc_blend565(col, bg_c1[x], cc_topw[rl], cc_add);
+                                }
+                                orow16[x] = col;
+                            }
+                        } else {
+                            for (int x = 0; x < w; x++) {
+                                uint16_t col = bg_c0[x];
+                                int ly = bg_l0[x];
+                                if (bg_line_cc && __builtin_expect(bg_cc0[x] != 0u, 0)) {
+                                    int rl = cc_second_ratio ? bg_l1[x] : ly;
+                                    col = cc_blend565(col, bg_c1[x], cc_topw[rl], cc_add);
+                                }
+                                if (__builtin_expect(co_nz[ly] != 0u, 0))
+                                    col = (uint16_t)(co_lut_r[ly][col >> 11] |
+                                                     co_lut_g[ly][(col >> 5) & 63u] |
+                                                     co_lut_b[ly][col & 31u]);
+                                orow16[x] = col;
+                            }
+                        }
+                        continue;
+                    }
+                    if (sp_fast_clmd) {
+                        const uint8_t *fb_row = fb + (uint32_t)(y >> sp_yshift) * 1024u;
+                        unsigned sp_caos_base = spcaos << 8;
+                        const uint8_t rgb_k   = sp_key_tab[0];
+                        const uint8_t rgb_pcc = sp_pcc_tab[0];
+                        const int cond_msb    = (sp_cond == 3u) && cc_en[6];
+
+                        #define DO_FUSED_BG_PX(xi_) do { \
+                            uint16_t _col = bg_c0[(xi_)]; \
+                            int _ly = bg_l0[(xi_)]; \
+                            if (bg_line_cc && __builtin_expect(bg_cc0[(xi_)] != 0u, 0)) { \
+                                int _rl = cc_second_ratio ? bg_l1[(xi_)] : _ly; \
+                                _col = cc_blend565(_col, bg_c1[(xi_)], cc_topw[_rl], cc_add); \
+                            } \
+                            if (co_any && __builtin_expect(co_nz[_ly] != 0u, 0)) \
+                                _col = (uint16_t)(co_lut_r[_ly][_col >> 11] | \
+                                                  co_lut_g[_ly][(_col >> 5) & 63u] | \
+                                                  co_lut_b[_ly][_col & 31u]); \
+                            orow16[(xi_)] = _col; \
+                        } while (0)
+
+                        #define DO_FUSED_SP_PX(xi_, raw16_) do { \
+                            uint16_t _p = __builtin_bswap16((uint16_t)(raw16_)); \
+                            uint16_t _col = bg_c0[(xi_)]; \
+                            uint8_t  _k0  = bg_k0[(xi_)]; \
+                            int      _ly  = bg_l0[(xi_)]; \
+                            uint16_t _c1  = 0u; \
+                            int      _l1  = 0; \
+                            uint8_t  _pcc = 0u; \
+                            uint8_t  _spr = 0u; \
+                            int      _sh_pri = 0; \
+                            if (_p & 0x8000u) { \
+                                if (rgb_k > _k0) { \
+                                    uint16_t _scol = rgb555_to_rgb565(_p); \
+                                    if (cc_any && rgb_pcc) { _c1 = _col; _l1 = _ly; _pcc = 1u; _spr = 0u; } \
+                                    _col = _scol; _k0 = rgb_k; _ly = 6; \
+                                } else if (bg_line_cc && bg_cc0[(xi_)]) { \
+                                    _pcc = 1u; \
+                                    if (rgb_k > bg_k1[(xi_)]) { _c1 = rgb555_to_rgb565(_p); _l1 = 6; } \
+                                    else { _c1 = bg_c1[(xi_)]; _l1 = bg_l1[(xi_)]; } \
+                                } \
+                            } else { \
+                                unsigned _cd = _p & sp_cmask; \
+                                unsigned _pidx = (_p >> sp_pshift) & sp_pmax; \
+                                if (__builtin_expect(_cd != sp_shadow_val, 1)) { \
+                                    uint8_t _sk = sp_key_tab[_pidx]; \
+                                    if (_sk > _k0) { \
+                                        unsigned _ci = (sp_caos_base + _cd) & 0x7FFu; \
+                                        if (cc_any) { \
+                                            uint8_t _spcc = cond_msb ? cram_msb_lut[_ci] : sp_pcc_tab[_pidx]; \
+                                            if (_spcc) { \
+                                                _c1 = _col; _l1 = _ly; _pcc = 1u; \
+                                                _spr = (sp_cshift >= 0) ? (uint8_t)((_p >> sp_cshift) & sp_rmax) : 0u; \
+                                            } \
+                                        } \
+                                        _col = cram_lut565[_ci]; _k0 = _sk; _ly = 6; \
+                                    } else if (bg_line_cc && bg_cc0[(xi_)]) { \
+                                        _pcc = 1u; \
+                                        if (_sk > bg_k1[(xi_)]) { \
+                                            unsigned _ci = (sp_caos_base + _cd) & 0x7FFu; \
+                                            _c1 = cram_lut565[_ci]; _l1 = 6; \
+                                        } else { _c1 = bg_c1[(xi_)]; _l1 = bg_l1[(xi_)]; } \
+                                    } \
+                                } else { \
+                                    int _spp = sp_prio_tab[_pidx]; \
+                                    if (_spp > 0) _sh_pri = _spp; \
+                                    if (bg_line_cc && bg_cc0[(xi_)]) { _pcc = 1u; _c1 = bg_c1[(xi_)]; _l1 = bg_l1[(xi_)]; } \
+                                } \
+                            } \
+                            if (cc_any && __builtin_expect(_pcc != 0u, 0)) { \
+                                int _rl = cc_second_ratio ? _l1 : _ly; \
+                                unsigned _topw = (_rl == 6) ? (31u - (unsigned)sp_ccr_tab[_spr]) : cc_topw[_rl]; \
+                                _col = cc_blend565(_col, _c1, _topw, cc_add); \
+                            } \
+                            if (__builtin_expect(_sh_pri > 0 && _sh_pri >= (int)((_k0 >> 3) & 7u), 0)) { \
+                                if (shadow_en[_ly]) _col = (uint16_t)((_col >> 1) & 0x7BEFu); \
+                            } \
+                            if (co_any && __builtin_expect(co_nz[_ly] != 0u, 0)) \
+                                _col = (uint16_t)(co_lut_r[_ly][_col >> 11] | \
+                                                  co_lut_g[_ly][(_col >> 5) & 63u] | \
+                                                  co_lut_b[_ly][_col & 31u]); \
+                            orow16[(xi_)] = _col; \
+                        } while (0)
+
+                        int x = 0;
+                        for (; x + 3 < w; x += 4) {
+                            uint32_t w0, w1;
+                            memcpy(&w0, fb_row + (unsigned)x * 2u, 4u);
+                            memcpy(&w1, fb_row + (unsigned)x * 2u + 4u, 4u);
+                            if ((w0 | w1) == 0u) {
+                                if (!bg_line_cc && !co_any) {
+                                    memcpy(&orow16[x], &bg_c0[x], 8u);
+                                } else if (!co_any) {
+                                    uint32_t cc4;
+                                    memcpy(&cc4, &bg_cc0[x], 4u);
+                                    if (__builtin_expect(cc4 == 0u, 1)) {
+                                        memcpy(&orow16[x], &bg_c0[x], 8u);
+                                    } else {
+                                        DO_FUSED_BG_PX(x);     DO_FUSED_BG_PX(x + 1);
+                                        DO_FUSED_BG_PX(x + 2); DO_FUSED_BG_PX(x + 3);
+                                    }
+                                } else {
+                                    DO_FUSED_BG_PX(x);     DO_FUSED_BG_PX(x + 1);
+                                    DO_FUSED_BG_PX(x + 2); DO_FUSED_BG_PX(x + 3);
+                                }
+                                continue;
+                            }
+                            if (w0) {
+                                uint16_t r0 = (uint16_t)(w0 & 0xFFFFu);
+                                uint16_t r1 = (uint16_t)(w0 >> 16);
+                                if (r0) DO_FUSED_SP_PX(x,     r0); else DO_FUSED_BG_PX(x);
+                                if (r1) DO_FUSED_SP_PX(x + 1, r1); else DO_FUSED_BG_PX(x + 1);
+                            } else if (!bg_line_cc && !co_any) {
+                                memcpy(&orow16[x], &bg_c0[x], 4u);
+                            } else {
+                                DO_FUSED_BG_PX(x); DO_FUSED_BG_PX(x + 1);
+                            }
+                            if (w1) {
+                                uint16_t r2 = (uint16_t)(w1 & 0xFFFFu);
+                                uint16_t r3 = (uint16_t)(w1 >> 16);
+                                if (r2) DO_FUSED_SP_PX(x + 2, r2); else DO_FUSED_BG_PX(x + 2);
+                                if (r3) DO_FUSED_SP_PX(x + 3, r3); else DO_FUSED_BG_PX(x + 3);
+                            } else if (!bg_line_cc && !co_any) {
+                                memcpy(&orow16[x + 2], &bg_c0[x + 2], 4u);
+                            } else {
+                                DO_FUSED_BG_PX(x + 2); DO_FUSED_BG_PX(x + 3);
+                            }
+                        }
+                        for (; x < w; x++) {
+                            uint16_t raw_p;
+                            memcpy(&raw_p, fb_row + (unsigned)x * 2u, 2u);
+                            if (raw_p) DO_FUSED_SP_PX(x, raw_p);
+                            else       DO_FUSED_BG_PX(x);
+                        }
+                        #undef DO_FUSED_BG_PX
+                        #undef DO_FUSED_SP_PX
+                        continue;
+                    }
+
+                    /* Non-SPCLMD sprite fallback on bg565_use */
+                    memcpy(ln_c0, bg_c0, (size_t)w * sizeof(uint16_t));
+                    memcpy(ln_k0, bg_k0, (size_t)w);
+                    memcpy(ln_l0, bg_l0, (size_t)w);
+                    if (cc_any) {
+                        memcpy(ln_c1,  bg_c1,  (size_t)w * sizeof(uint16_t));
+                        memcpy(ln_k1,  bg_k1,  (size_t)w);
+                        memcpy(ln_l1,  bg_l1,  (size_t)w);
+                        memcpy(ln_cc0, bg_cc0, (size_t)w);
+                        line_has_cc = bg_line_cc;
+                    }
+                    goto do_sprites_565;
+                }
+
+                uint16_t backc565 = argb_to_rgb565(back_colour(s, y));
+
+                /* 1. Fast scanline clear (16-bit RGB565, skip 2nd screen when !cc_any). */
+                memset(ln_k0, bk_key, (size_t)w);
+                memset(ln_l0, 5, (size_t)w);
+                {
+                    uint32_t bc2 = (uint32_t)backc565 | ((uint32_t)backc565 << 16);
+                    int x = 0;
+                    for (; x + 1 < w; x += 2) memcpy(&ln_c0[x], &bc2, 4u);
+                    if (x < w) ln_c0[x] = backc565;
+                    if (cc_any) {
+                        memset(ln_k1, bk_key, (size_t)w);
+                        memset(ln_l1, 5, (size_t)w);
+                        memset(ln_cc0, 0, (size_t)w);
+                        x = 0;
+                        for (; x + 1 < w; x += 2) memcpy(&ln_c1[x], &bc2, 4u);
+                        if (x < w) ln_c1[x] = backc565;
+                    }
+                }
+
+                /* 2. Background layers: 16-bit RGB565 tile-span renderer (4bpp + 8bpp!). */
+                const int rot_y = y >> sp_yshift;
+                int32_t rXsp = 0, rYsp = 0;
+                if (rp.present) {
+                    int32_t xst = rp.Xst + rp.dXst * rot_y;
+                    int32_t yst = rp.Yst + rp.dYst * rot_y;
+                    rXsp = (int32_t)(((int64_t)rp.A * (xst - (rp.Px << 10)) +
+                                      (int64_t)rp.B * (yst - (rp.Py << 10)) +
+                                      (int64_t)rp.C * (rp.Zst - (rp.Pz << 10))) >> 10);
+                    rYsp = (int32_t)(((int64_t)rp.D * (xst - (rp.Px << 10)) +
+                                      (int64_t)rp.E * (yst - (rp.Py << 10)) +
+                                      (int64_t)rp.F * (rp.Zst - (rp.Pz << 10))) >> 10);
+                }
+
+                uint8_t max_k_drawn = bk_key;
+                for (int k = 0; k < nord; k++) {
+                    int n = ord[k].n;
+                    int base_pri = ord[k].pass;
+                    int sm = sp_mode[n];
+                    unsigned cmode = cc_mode_tab[n];
+                    unsigned sfb = sf_bank_tab[n];
+                    int cen = cc_en[n];
+                    int has_win = wl_bg[n];
+                    if (has_win) win_calc(s, &ws_bg[n], y, w, NULL, win_bg[n]);
+                    const uint8_t *wmask = has_win ? win_bg[n] : NULL;
+                    uint8_t prev_max_k = max_k_drawn;
+                    uint8_t lyr_max_k = SORT_KEY(n, (sm == 0) ? base_pri : (base_pri | 1));
+                    if (lyr_max_k > max_k_drawn) max_k_drawn = lyr_max_k;
+
+                    if (!ord[k].rot && !cfg[n].bitmap && !ccfg[n].bitmap &&
+                        !ccfg[n].vcell_on && ccfg[n].colours <= 1u) {
+                        cell_cfg *c = &ccfg[n];
+                        int lsc = c->lsc_on && y >= 0 && y < LS_MAXLINES;
+                        int32_t step_x = lsc ? c->ls_z[y] : c->zoom_h;
+                        int32_t base_fx = lsc ? ls_sext19(c->ls_x[y] + c->scroll_fx) : c->scroll_fx;
+                        int32_t base_fy = lsc ? ls_sext19(c->ls_y[y] + c->scroll_fy) : c->scroll_fy;
+                        int32_t sy = (base_fy + (lsc ? 0 : y * c->zoom_v)) >> 8;
+                        unsigned py = (unsigned)sy & c->spanh_mask;
+                        unsigned row_plane_base = (py >> c->ph_sh) * (unsigned)c->grid;
+                        unsigned iny = py & c->ph_mask;
+                        unsigned page_y_off = (iny >> 9) << c->planew_sh;
+                        unsigned pat_y_off  = ((iny & 511u) >> c->pat_sh) << c->ppp_sh;
+                        int cy_nf = (int)(iny & c->pat_mask);
+                        int cy_fl = (int)c->pat_mask - cy_nf;
+                        unsigned caos_base = c->caos << 8;
+                        uint32_t last_pn = 0xFFFFFFFFu;
+                        unsigned charaddr = 0, paladdr = 0;
+                        int flip = 0, spb = 0, ccbit = 0;
+                        int simple_pri_cc = (sm <= 1) && (!cen || cmode <= 1u);
+                        int trans = c->transparent;
+                        unsigned pstep_sh = c->page_step_sh;
+                        unsigned pnstep_sh = c->pn_step_sh;
+
+                        if (step_x == 0x100) {
+                            int32_t sx0 = base_fx >> 8;
+                            const int use_tc = (w <= 512);
+                            if (use_tc) {
+                                uint32_t ty_key = ((py >> c->pat_sh) << 12) | ((uint32_t)sx0 & c->spanw_mask);
+                                if (tc_key[n] != ty_key) {
+                                    tc_key[n] = ty_key;
+                                    uint8_t any_cc = 0;
+                                    int ti = 0;
+                                    for (int tx = 0; tx < w; ) {
+                                        unsigned px = (unsigned)(sx0 + tx) & c->spanw_mask;
+                                        unsigned rem = 8u - (px & 7u);
+                                        if (tx + (int)rem > w) rem = (unsigned)(w - tx);
+                                        unsigned plane = row_plane_base + (px >> c->pw_sh);
+                                        if (plane >= 16u) plane = 15u;
+                                        unsigned inx = px & c->pw_mask;
+                                        uint32_t pnaddr = c->page[plane]
+                                                        + ((page_y_off + (inx >> 9)) << pstep_sh)
+                                                        + ((pat_y_off + ((inx & 511u) >> c->pat_sh)) << pnstep_sh);
+                                        if (pnaddr != last_pn) {
+                                            last_pn = pnaddr;
+                                            if (c->one_word) {
+                                                uint16_t t1 = vram16(s, pnaddr);
+                                                cell_decode_one_word(c, t1, &charaddr, &paladdr, &flip, &spb);
+                                                ccbit = (int)((c->supp >> 8) & 1u);
+                                            } else {
+                                                uint16_t t1 = vram16(s, pnaddr);
+                                                uint16_t t2 = vram16(s, pnaddr + 2u);
+                                                charaddr = (unsigned)(t2 & 0x7FFFu);
+                                                flip     = (int)((t1 & 0xC000u) >> 14);
+                                                spb      = (int)((t1 >> 13) & 1u);
+                                                ccbit    = (int)((t1 >> 12) & 1u);
+                                                paladdr  = (c->colours == 0u) ? (unsigned)((t1 & 0x7Fu) << 4)
+                                                                              : (unsigned)((t1 & 0x70u) << 4);
+                                            }
+                                            charaddr *= 0x20u;
+                                        }
+                                        int tpri = (sm == 1) ? ((base_pri & ~1) | spb) : base_pri;
+                                        int tcc  = cen && (cmode == 0u || (cmode == 1u && ccbit));
+                                        if (tcc) any_cc = 1;
+                                        v2_tile_ent *te = &tc[n][ti++];
+                                        te->charaddr = charaddr;
+                                        te->pal_base = (uint16_t)((caos_base + paladdr) & 0x7FFu);
+                                        te->flags    = (uint8_t)((flip & 3) | ((spb & 1) << 2) | ((ccbit & 1) << 3) | ((tcc & 1) << 4));
+                                        te->tile_pri = (uint8_t)tpri;
+                                        tx += (int)rem;
+                                    }
+                                    tc_any_cc[n] = any_cc;
+                                }
+                                if (tc_any_cc[n]) line_has_cc = 1;
+                            }
+                            int ti = 0;
+                            for (int x = 0; x < w; ) {
+                                unsigned px = (unsigned)(sx0 + x) & c->spanw_mask;
+                                unsigned rem = 8u - (px & 7u);
+                                if (x + (int)rem > w) rem = (unsigned)(w - x);
+                                unsigned pal_base;
+                                int tile_pri, tile_cc;
+                                if (use_tc) {
+                                    const v2_tile_ent *te = &tc[n][ti++];
+                                    charaddr = te->charaddr;
+                                    pal_base = te->pal_base;
+                                    uint8_t fl = te->flags;
+                                    flip     = fl & 3;
+                                    spb      = (fl >> 2) & 1;
+                                    ccbit    = (fl >> 3) & 1;
+                                    tile_cc  = (fl >> 4) & 1;
+                                    tile_pri = te->tile_pri;
+                                } else {
+                                    unsigned plane = row_plane_base + (px >> c->pw_sh);
+                                    if (plane >= 16u) plane = 15u;
+                                    unsigned inx = px & c->pw_mask;
+                                    uint32_t pnaddr = c->page[plane]
+                                                    + ((page_y_off + (inx >> 9)) << pstep_sh)
+                                                    + ((pat_y_off + ((inx & 511u) >> c->pat_sh)) << pnstep_sh);
+                                    if (pnaddr != last_pn) {
+                                        last_pn = pnaddr;
+                                        if (c->one_word) {
+                                            uint16_t t1 = vram16(s, pnaddr);
+                                            cell_decode_one_word(c, t1, &charaddr, &paladdr, &flip, &spb);
+                                            ccbit = (int)((c->supp >> 8) & 1u);
+                                        } else {
+                                            uint16_t t1 = vram16(s, pnaddr);
+                                            uint16_t t2 = vram16(s, pnaddr + 2u);
+                                            charaddr = (unsigned)(t2 & 0x7FFFu);
+                                            flip     = (int)((t1 & 0xC000u) >> 14);
+                                            spb      = (int)((t1 >> 13) & 1u);
+                                            ccbit    = (int)((t1 >> 12) & 1u);
+                                            paladdr  = (c->colours == 0u) ? (unsigned)((t1 & 0x7Fu) << 4)
+                                                                          : (unsigned)((t1 & 0x70u) << 4);
+                                        }
+                                        charaddr *= 0x20u;
+                                    }
+                                    pal_base = (caos_base + paladdr) & 0x7FFu;
+                                    tile_pri = (sm == 1) ? ((base_pri & ~1) | spb) : base_pri;
+                                    tile_cc  = cen && (cmode == 0u || (cmode == 1u && ccbit));
+                                    if (tile_cc) line_has_cc = 1;
+                                }
+                                int cy = (flip & 2) ? cy_fl : cy_nf;
+                                int cx0 = (int)(px & c->pat_mask);
+                                int cx_s = (flip & 1) ? ((int)c->pat_mask - cx0) : cx0;
+                                int cx_d = (flip & 1) ? -1 : 1;
+                                unsigned sub = (unsigned)(((cy >> 3) << c->cellsz_sh) + (cx_s >> 3));
+
+                                if (c->colours == 0u) {
+                                    const uint8_t *row = &vram[(charaddr + sub * 32u + (unsigned)(cy & 7) * 4u) & (VDP2_VRAM_SZ - 1u)];
+                                    uint32_t rw0;
+                                    memcpy(&rw0, row, 4u);
+                                    if (trans && rw0 == 0u) {
+                                        x += (int)rem;
+                                        continue;
+                                    }
+                                    if (bg565_fill) loc_cram_mask |= (1u << (pal_base >> 6));
+                                    if (simple_pri_cc) {
+                                        uint8_t tk = SORT_KEY(n, tile_pri);
+                                        const uint16_t *pal = &cram_lut565[pal_base];
+                                        if (rem == 8u && !has_win && (pal_base <= 0x7F0u)) {
+                                            if (!(flip & 1) && (!trans || !VDP2_HAS_ZERO_NIBBLE(rw0))) {
+                                                /* SWAR opaque 8-dot 4bpp fast path: zero per-pixel branches! */
+                                                if (prev_max_k == bk_key) {
+                                                    uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                    uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                    memcpy(&ln_k0[x], &tk4, 4u); memcpy(&ln_k0[x + 4], &tk4, 4u);
+                                                    memcpy(&ln_l0[x], &nl4, 4u); memcpy(&ln_l0[x + 4], &nl4, 4u);
+                                                    if (cc_any) {
+                                                        uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                        memcpy(&ln_cc0[x], &cc4, 4u); memcpy(&ln_cc0[x + 4], &cc4, 4u);
+                                                    }
+                                                    uint8_t b0 = row[0], b1 = row[1], b2 = row[2], b3 = row[3];
+                                                    ln_c0[x + 0] = pal[b0 >> 4]; ln_c0[x + 1] = pal[b0 & 15u];
+                                                    ln_c0[x + 2] = pal[b1 >> 4]; ln_c0[x + 3] = pal[b1 & 15u];
+                                                    ln_c0[x + 4] = pal[b2 >> 4]; ln_c0[x + 5] = pal[b2 & 15u];
+                                                    ln_c0[x + 6] = pal[b3 >> 4]; ln_c0[x + 7] = pal[b3 & 15u];
+                                                    x += 8;
+                                                    continue;
+                                                } else if (tk > prev_max_k) {
+                                                    if (cc_any) {
+                                                        memcpy(&ln_k1[x], &ln_k0[x], 8u);
+                                                        memcpy(&ln_l1[x], &ln_l0[x], 8u);
+                                                        memcpy(&ln_c1[x], &ln_c0[x], 16u);
+                                                        uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                        memcpy(&ln_cc0[x], &cc4, 4u); memcpy(&ln_cc0[x + 4], &cc4, 4u);
+                                                    }
+                                                    uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                    uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                    memcpy(&ln_k0[x], &tk4, 4u); memcpy(&ln_k0[x + 4], &tk4, 4u);
+                                                    memcpy(&ln_l0[x], &nl4, 4u); memcpy(&ln_l0[x + 4], &nl4, 4u);
+                                                    uint8_t b0 = row[0], b1 = row[1], b2 = row[2], b3 = row[3];
+                                                    ln_c0[x + 0] = pal[b0 >> 4]; ln_c0[x + 1] = pal[b0 & 15u];
+                                                    ln_c0[x + 2] = pal[b1 >> 4]; ln_c0[x + 3] = pal[b1 & 15u];
+                                                    ln_c0[x + 4] = pal[b2 >> 4]; ln_c0[x + 5] = pal[b2 & 15u];
+                                                    ln_c0[x + 6] = pal[b3 >> 4]; ln_c0[x + 7] = pal[b3 & 15u];
+                                                    x += 8;
+                                                    continue;
+                                                }
+                                            }
+                                            #define LOOP_4BPP_565(WRITE_OP) do { \
+                                                if (!(flip & 1)) { \
+                                                    for (unsigned bp = 0; bp < 4u; bp++) { \
+                                                        uint8_t b = row[bp]; \
+                                                        if (trans && b == 0u) continue; \
+                                                        int xi = x + (int)(bp * 2u); \
+                                                        unsigned hi = (unsigned)(b >> 4); \
+                                                        if (!trans || hi) { uint16_t _c = pal[hi]; WRITE_OP(xi, _c); } \
+                                                        unsigned lo = b & 0x0Fu; \
+                                                        xi++; \
+                                                        if (!trans || lo) { uint16_t _c = pal[lo]; WRITE_OP(xi, _c); } \
+                                                    } \
+                                                } else { \
+                                                    for (unsigned bp = 0; bp < 4u; bp++) { \
+                                                        uint8_t b = row[3u - bp]; \
+                                                        if (trans && b == 0u) continue; \
+                                                        int xi = x + (int)(bp * 2u); \
+                                                        unsigned lo = b & 0x0Fu; \
+                                                        if (!trans || lo) { uint16_t _c = pal[lo]; WRITE_OP(xi, _c); } \
+                                                        unsigned hi = (unsigned)(b >> 4); \
+                                                        xi++; \
+                                                        if (!trans || hi) { uint16_t _c = pal[hi]; WRITE_OP(xi, _c); } \
+                                                    } \
+                                                } \
+                                            } while (0)
+                                            #define W_FIRST(xi_, c_) do { \
+                                                ln_k0[(xi_)] = tk; ln_l0[(xi_)] = (uint8_t)n; ln_c0[(xi_)] = (c_); \
+                                                if (cc_any) ln_cc0[(xi_)] = (uint8_t)tile_cc; \
+                                            } while (0)
+                                            #define W_ABOVE(xi_, c_) do { \
+                                                if (cc_any) { \
+                                                    ln_k1[(xi_)] = ln_k0[(xi_)]; ln_l1[(xi_)] = ln_l0[(xi_)]; ln_c1[(xi_)] = ln_c0[(xi_)]; \
+                                                    ln_cc0[(xi_)] = (uint8_t)tile_cc; \
+                                                } \
+                                                ln_k0[(xi_)] = tk; ln_l0[(xi_)] = (uint8_t)n; ln_c0[(xi_)] = (c_); \
+                                            } while (0)
+                                            #define W_GEN(xi_, c_) do { \
+                                                if (tk > ln_k0[(xi_)]) { \
+                                                    if (cc_any) { \
+                                                        ln_k1[(xi_)] = ln_k0[(xi_)]; ln_l1[(xi_)] = ln_l0[(xi_)]; ln_c1[(xi_)] = ln_c0[(xi_)]; \
+                                                        ln_cc0[(xi_)] = (uint8_t)tile_cc; \
+                                                    } \
+                                                    ln_k0[(xi_)] = tk; ln_l0[(xi_)] = (uint8_t)n; ln_c0[(xi_)] = (c_); \
+                                                } else if (cc_any && tk > ln_k1[(xi_)]) { \
+                                                    ln_k1[(xi_)] = tk; ln_l1[(xi_)] = (uint8_t)n; ln_c1[(xi_)] = (c_); \
+                                                } \
+                                            } while (0)
+                                            if (prev_max_k == bk_key)      LOOP_4BPP_565(W_FIRST);
+                                            else if (tk > prev_max_k)      LOOP_4BPP_565(W_ABOVE);
+                                            else                           LOOP_4BPP_565(W_GEN);
+                                            #undef LOOP_4BPP_565
+                                            #undef W_FIRST
+                                            #undef W_ABOVE
+                                            #undef W_GEN
+                                        } else {
+                                            for (unsigned j = 0; j < rem; j++) {
+                                                int xi = x + (int)j;
+                                                if (wmask && wmask[xi]) continue;
+                                                int cx = cx_s + (int)j * cx_d;
+                                                uint8_t b = row[(cx & 7) >> 1];
+                                                unsigned idx = (cx & 1) ? (b & 0x0Fu) : (unsigned)(b >> 4);
+                                                if (trans && !idx) continue;
+                                                uint16_t col = cram_lut565[(pal_base + idx) & 0x7FFu];
+                                                if (tk > ln_k0[xi]) {
+                                                    if (cc_any) { ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi]; ln_cc0[xi] = (uint8_t)tile_cc; }
+                                                    ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = col;
+                                                } else if (cc_any && tk > ln_k1[xi]) {
+                                                    ln_k1[xi] = tk; ln_l1[xi] = (uint8_t)n; ln_c1[xi] = col;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for (unsigned j = 0; j < rem; j++) {
+                                            int xi = x + (int)j;
+                                            if (wmask && wmask[xi]) continue;
+                                            int cx = cx_s + (int)j * cx_d;
+                                            uint8_t b = row[(cx & 7) >> 1];
+                                            unsigned idx = (cx & 1) ? (b & 0x0Fu) : (unsigned)(b >> 4);
+                                            if (trans && !idx) continue;
+                                            unsigned ci = (pal_base + idx) & 0x7FFu;
+                                            unsigned code = (idx >> 1) & 7u;
+                                            int cmatch = (int)((sfcode_reg >> (sfb * 8u + code)) & 1u);
+                                            int pri = (sm == 2) ? ((base_pri & ~1) | (spb ? cmatch : 0)) : tile_pri;
+                                            int pcc = cen && (cmode == 0u || (cmode == 1u && ccbit) ||
+                                                              (cmode == 2u && ccbit && cmatch) ||
+                                                              (cmode == 3u && cram_msb_lut[ci]));
+                                            PUSH_LN565(xi, n, pri, cram_lut565[ci], pcc);
+                                        }
+                                    }
+                                } else {
+                                    /* 8bpp cell (NBG1 & NBG3 in Princess Crown!): full 8-dot lifted fast path! */
+                                    const uint8_t *row = &vram[(charaddr + sub * 64u + (unsigned)(cy & 7) * 8u) & (VDP2_VRAM_SZ - 1u)];
+                                    uint32_t rw0, rw1;
+                                    memcpy(&rw0, row, 4u);
+                                    memcpy(&rw1, row + 4u, 4u);
+                                    if (trans && (rw0 | rw1) == 0u) {
+                                        x += (int)rem;
+                                        continue;
+                                    }
+                                    if (bg565_fill) {
+                                        loc_cram_mask |= (1u << ((pal_base >> 6) & 31u))
+                                                      |  (1u << (((pal_base + 64u) >> 6) & 31u))
+                                                      |  (1u << (((pal_base + 128u) >> 6) & 31u))
+                                                      |  (1u << (((pal_base + 192u) >> 6) & 31u));
+                                    }
+                                    if (simple_pri_cc) {
+                                        uint8_t tk = SORT_KEY(n, tile_pri);
+                                        const uint16_t *pal = &cram_lut565[pal_base];
+                                        if (rem == 8u && !has_win && (pal_base <= 0x700u)) {
+                                            if (prev_max_k == bk_key) {
+                                                if (!(flip & 1)) {
+                                                    int op0 = (!trans || !VDP2_HAS_ZERO_BYTE(rw0));
+                                                    int op1 = (!trans || !VDP2_HAS_ZERO_BYTE(rw1));
+                                                    if (op0 && op1) {
+                                                        uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                        uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                        memcpy(&ln_k0[x], &tk4, 4u); memcpy(&ln_k0[x + 4], &tk4, 4u);
+                                                        memcpy(&ln_l0[x], &nl4, 4u); memcpy(&ln_l0[x + 4], &nl4, 4u);
+                                                        if (cc_any) {
+                                                            uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                            memcpy(&ln_cc0[x], &cc4, 4u); memcpy(&ln_cc0[x + 4], &cc4, 4u);
+                                                        }
+                                                        ln_c0[x + 0] = pal[row[0]]; ln_c0[x + 1] = pal[row[1]];
+                                                        ln_c0[x + 2] = pal[row[2]]; ln_c0[x + 3] = pal[row[3]];
+                                                        ln_c0[x + 4] = pal[row[4]]; ln_c0[x + 5] = pal[row[5]];
+                                                        ln_c0[x + 6] = pal[row[6]]; ln_c0[x + 7] = pal[row[7]];
+                                                    } else {
+                                                        if (op0) {
+                                                            uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                            uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                            memcpy(&ln_k0[x], &tk4, 4u);
+                                                            memcpy(&ln_l0[x], &nl4, 4u);
+                                                            if (cc_any) {
+                                                                uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                                memcpy(&ln_cc0[x], &cc4, 4u);
+                                                            }
+                                                            ln_c0[x + 0] = pal[row[0]]; ln_c0[x + 1] = pal[row[1]];
+                                                            ln_c0[x + 2] = pal[row[2]]; ln_c0[x + 3] = pal[row[3]];
+                                                        } else if (rw0) {
+                                                            for (int j = 0; j < 4; j++) {
+                                                                unsigned idx = row[j];
+                                                                if (!idx) continue;
+                                                                int xi = x + j;
+                                                                ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = pal[idx];
+                                                                if (cc_any) ln_cc0[xi] = (uint8_t)tile_cc;
+                                                            }
+                                                        }
+                                                        if (op1) {
+                                                            uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                            uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                            memcpy(&ln_k0[x + 4], &tk4, 4u);
+                                                            memcpy(&ln_l0[x + 4], &nl4, 4u);
+                                                            if (cc_any) {
+                                                                uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                                memcpy(&ln_cc0[x + 4], &cc4, 4u);
+                                                            }
+                                                            ln_c0[x + 4] = pal[row[4]]; ln_c0[x + 5] = pal[row[5]];
+                                                            ln_c0[x + 6] = pal[row[6]]; ln_c0[x + 7] = pal[row[7]];
+                                                        } else if (rw1) {
+                                                            for (int j = 4; j < 8; j++) {
+                                                                unsigned idx = row[j];
+                                                                if (!idx) continue;
+                                                                int xi = x + j;
+                                                                ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = pal[idx];
+                                                                if (cc_any) ln_cc0[xi] = (uint8_t)tile_cc;
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for (int j = 0; j < 8; j++) {
+                                                        unsigned idx = row[7 - j];
+                                                        if (trans && !idx) continue;
+                                                        int xi = x + j;
+                                                        ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = pal[idx];
+                                                        if (cc_any) ln_cc0[xi] = (uint8_t)tile_cc;
+                                                    }
+                                                }
+                                            } else if (tk > prev_max_k) {
+                                                if (!(flip & 1)) {
+                                                    int op0 = (!trans || !VDP2_HAS_ZERO_BYTE(rw0));
+                                                    int op1 = (!trans || !VDP2_HAS_ZERO_BYTE(rw1));
+                                                    if (op0 && op1) {
+                                                        if (cc_any) {
+                                                            memcpy(&ln_k1[x], &ln_k0[x], 8u);
+                                                            memcpy(&ln_l1[x], &ln_l0[x], 8u);
+                                                            memcpy(&ln_c1[x], &ln_c0[x], 16u);
+                                                            uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                            memcpy(&ln_cc0[x], &cc4, 4u); memcpy(&ln_cc0[x + 4], &cc4, 4u);
+                                                        }
+                                                        uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                        uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                        memcpy(&ln_k0[x], &tk4, 4u); memcpy(&ln_k0[x + 4], &tk4, 4u);
+                                                        memcpy(&ln_l0[x], &nl4, 4u); memcpy(&ln_l0[x + 4], &nl4, 4u);
+                                                        ln_c0[x + 0] = pal[row[0]]; ln_c0[x + 1] = pal[row[1]];
+                                                        ln_c0[x + 2] = pal[row[2]]; ln_c0[x + 3] = pal[row[3]];
+                                                        ln_c0[x + 4] = pal[row[4]]; ln_c0[x + 5] = pal[row[5]];
+                                                        ln_c0[x + 6] = pal[row[6]]; ln_c0[x + 7] = pal[row[7]];
+                                                    } else {
+                                                        if (op0) {
+                                                            if (cc_any) {
+                                                                memcpy(&ln_k1[x], &ln_k0[x], 4u);
+                                                                memcpy(&ln_l1[x], &ln_l0[x], 4u);
+                                                                memcpy(&ln_c1[x], &ln_c0[x], 8u);
+                                                                uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                                memcpy(&ln_cc0[x], &cc4, 4u);
+                                                            }
+                                                            uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                            uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                            memcpy(&ln_k0[x], &tk4, 4u);
+                                                            memcpy(&ln_l0[x], &nl4, 4u);
+                                                            ln_c0[x + 0] = pal[row[0]]; ln_c0[x + 1] = pal[row[1]];
+                                                            ln_c0[x + 2] = pal[row[2]]; ln_c0[x + 3] = pal[row[3]];
+                                                        } else if (rw0) {
+                                                            for (int j = 0; j < 4; j++) {
+                                                                unsigned idx = row[j];
+                                                                if (!idx) continue;
+                                                                int xi = x + j;
+                                                                if (cc_any) { ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi]; ln_cc0[xi] = (uint8_t)tile_cc; }
+                                                                ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = pal[idx];
+                                                            }
+                                                        }
+                                                        if (op1) {
+                                                            if (cc_any) {
+                                                                memcpy(&ln_k1[x + 4], &ln_k0[x + 4], 4u);
+                                                                memcpy(&ln_l1[x + 4], &ln_l0[x + 4], 4u);
+                                                                memcpy(&ln_c1[x + 4], &ln_c0[x + 4], 8u);
+                                                                uint32_t cc4 = (uint32_t)(uint8_t)tile_cc * 0x01010101u;
+                                                                memcpy(&ln_cc0[x + 4], &cc4, 4u);
+                                                            }
+                                                            uint32_t tk4 = (uint32_t)tk * 0x01010101u;
+                                                            uint32_t nl4 = (uint32_t)(uint8_t)n * 0x01010101u;
+                                                            memcpy(&ln_k0[x + 4], &tk4, 4u);
+                                                            memcpy(&ln_l0[x + 4], &nl4, 4u);
+                                                            ln_c0[x + 4] = pal[row[4]]; ln_c0[x + 5] = pal[row[5]];
+                                                            ln_c0[x + 6] = pal[row[6]]; ln_c0[x + 7] = pal[row[7]];
+                                                        } else if (rw1) {
+                                                            for (int j = 4; j < 8; j++) {
+                                                                unsigned idx = row[j];
+                                                                if (!idx) continue;
+                                                                int xi = x + j;
+                                                                if (cc_any) { ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi]; ln_cc0[xi] = (uint8_t)tile_cc; }
+                                                                ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = pal[idx];
+                                                            }
+                                                        }
+                                                    }
+                                                } else {
+                                                    for (int j = 0; j < 8; j++) {
+                                                        unsigned idx = row[7 - j];
+                                                        if (trans && !idx) continue;
+                                                        int xi = x + j;
+                                                        if (cc_any) { ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi]; ln_cc0[xi] = (uint8_t)tile_cc; }
+                                                        ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = pal[idx];
+                                                    }
+                                                }
+                                            } else {
+                                                for (int j = 0; j < 8; j++) {
+                                                    unsigned idx = (flip & 1) ? row[7 - j] : row[j];
+                                                    if (trans && !idx) continue;
+                                                    int xi = x + j;
+                                                    uint16_t col = pal[idx];
+                                                    if (tk > ln_k0[xi]) {
+                                                        if (cc_any) { ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi]; ln_cc0[xi] = (uint8_t)tile_cc; }
+                                                        ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = col;
+                                                    } else if (cc_any && tk > ln_k1[xi]) {
+                                                        ln_k1[xi] = tk; ln_l1[xi] = (uint8_t)n; ln_c1[xi] = col;
+                                                    }
+                                                }
+                                            }
+                                        } else {
+                                            int pal_flat = (pal_base <= 0x700u);
+                                            for (unsigned j = 0; j < rem; j++) {
+                                                int xi = x + (int)j;
+                                                if (wmask && wmask[xi]) continue;
+                                                int cx = cx_s + (int)j * cx_d;
+                                                unsigned idx = row[cx & 7];
+                                                if (trans && !idx) continue;
+                                                uint16_t col = pal_flat ? pal[idx] : cram_lut565[(pal_base + idx) & 0x7FFu];
+                                                if (tk > ln_k0[xi]) {
+                                                    if (cc_any) { ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi]; ln_cc0[xi] = (uint8_t)tile_cc; }
+                                                    ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n; ln_c0[xi] = col;
+                                                } else if (cc_any && tk > ln_k1[xi]) {
+                                                    ln_k1[xi] = tk; ln_l1[xi] = (uint8_t)n; ln_c1[xi] = col;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for (unsigned j = 0; j < rem; j++) {
+                                            int xi = x + (int)j;
+                                            if (wmask && wmask[xi]) continue;
+                                            int cx = cx_s + (int)j * cx_d;
+                                            unsigned idx = row[cx & 7];
+                                            if (trans && !idx) continue;
+                                            unsigned ci = (pal_base + idx) & 0x7FFu;
+                                            unsigned code = (idx >> 1) & 7u;
+                                            int cmatch = (int)((sfcode_reg >> (sfb * 8u + code)) & 1u);
+                                            int pri = (sm == 2) ? ((base_pri & ~1) | (spb ? cmatch : 0)) : tile_pri;
+                                            int pcc = cen && (cmode == 0u || (cmode == 1u && ccbit) ||
+                                                              (cmode == 2u && ccbit && cmatch) ||
+                                                              (cmode == 3u && cram_msb_lut[ci]));
+                                            PUSH_LN565(xi, n, pri, cram_lut565[ci], pcc);
+                                        }
+                                    }
+                                }
+                                x += (int)rem;
+                            }
+                            continue;
+                        } else {
+                            /* Zoomed 4bpp/8bpp cell fast path (RGB565). */
+                            int32_t frac_x = base_fx;
+                            for (int x = 0; x < w; x++, frac_x += step_x) {
+                                if (wmask && wmask[x]) continue;
+                                unsigned px = (unsigned)(frac_x >> 8) & c->spanw_mask;
+                                unsigned plane = row_plane_base + (px >> c->pw_sh);
+                                if (plane >= 16u) plane = 15u;
+                                unsigned inx = px & c->pw_mask;
+                                uint32_t pnaddr = c->page[plane]
+                                                + ((page_y_off + (inx >> 9)) << pstep_sh)
+                                                + ((pat_y_off + ((inx & 511u) >> c->pat_sh)) << pnstep_sh);
+                                if (pnaddr != last_pn) {
+                                    last_pn = pnaddr;
+                                    if (c->one_word) {
+                                        uint16_t t1 = vram16(s, pnaddr);
+                                        cell_decode_one_word(c, t1, &charaddr, &paladdr, &flip, &spb);
+                                        ccbit = (int)((c->supp >> 8) & 1u);
+                                    } else {
+                                        uint16_t t1 = vram16(s, pnaddr);
+                                        uint16_t t2 = vram16(s, pnaddr + 2u);
+                                        charaddr = (unsigned)(t2 & 0x7FFFu);
+                                        flip     = (int)((t1 & 0xC000u) >> 14);
+                                        spb      = (int)((t1 >> 13) & 1u);
+                                        ccbit    = (int)((t1 >> 12) & 1u);
+                                        paladdr  = (c->colours == 0u) ? (unsigned)((t1 & 0x7Fu) << 4)
+                                                                      : (unsigned)((t1 & 0x70u) << 4);
+                                    }
+                                    charaddr *= 0x20u;
+                                }
+                                int cy = (flip & 2) ? cy_fl : cy_nf;
+                                int cx = (int)(px & c->pat_mask);
+                                if (flip & 1) cx = (int)c->pat_mask - cx;
+                                unsigned sub = (unsigned)(((cy >> 3) << c->cellsz_sh) + (cx >> 3));
+                                unsigned idx;
+                                if (c->colours == 0u) {
+                                    uint8_t b = vram[(charaddr + sub * 32u + (unsigned)(cy & 7) * 4u + (unsigned)((cx & 7) >> 1)) & (VDP2_VRAM_SZ - 1u)];
+                                    idx = (cx & 1) ? (b & 0x0Fu) : (unsigned)(b >> 4);
+                                } else {
+                                    idx = vram[(charaddr + sub * 64u + (unsigned)(cy & 7) * 8u + (unsigned)(cx & 7)) & (VDP2_VRAM_SZ - 1u)];
+                                }
+                                if (trans && !idx) continue;
+                                unsigned ci = (caos_base + paladdr + idx) & 0x7FFu;
+                                if (bg565_fill) loc_cram_mask |= (1u << (ci >> 6));
+                                int tile_pri = (sm == 1) ? ((base_pri & ~1) | spb) : base_pri;
+                                if (simple_pri_cc) {
+                                    int tile_cc = cen && (cmode == 0u || (cmode == 1u && ccbit));
+                                    PUSH_LN565(x, n, tile_pri, cram_lut565[ci], tile_cc);
+                                } else {
+                                    unsigned code = (idx >> 1) & 7u;
+                                    int cmatch = (int)((sfcode_reg >> (sfb * 8u + code)) & 1u);
+                                    int pri = (sm == 2) ? ((base_pri & ~1) | (spb ? cmatch : 0)) : tile_pri;
+                                    int pcc = cen && (cmode == 0u || (cmode == 1u && ccbit) ||
+                                                      (cmode == 2u && ccbit && cmatch) ||
+                                                      (cmode == 3u && cram_msb_lut[ci]));
+                                    PUSH_LN565(x, n, pri, cram_lut565[ci], pcc);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    /* General layer fallback (bitmap, vcell, >8bpp cell, RBG0). */
+                    if (bg565_fill) loc_cram_mask = 0xFFFFFFFFu;
+                    int64_t r_rx_acc = 0, r_ry_acc = 0, r_rx_inc = 0, r_ry_inc = 0;
+                    int r_affine = ord[k].rot && rp.present && !rp.coeff_enable && !rot_xshift;
+                    if (r_affine) {
+                        r_rx_acc = rp.kx * (int64_t)rXsp;
+                        r_ry_acc = rp.ky * (int64_t)rYsp;
+                        r_rx_inc = rp.kx * (int64_t)rp.incX;
+                        r_ry_inc = rp.ky * (int64_t)rp.incY;
+                    }
+                    int32_t rcoeff[704] = {0};
+                    uint8_t rtransparent[704] = {0};
+                    if (ord[k].rot && rp.coeff_enable) {
+                        uint32_t ka = rp.KA + (uint32_t)(rp.dKAst * rot_y);
+                        int32_t val = 0; uint8_t tr = 1;
+                        rot_coefficient(s, &rp, ka, &val, &tr);
+                        for (int x = 0; x < w; x++) {
+                            rcoeff[x] = val; rtransparent[x] = tr;
+                            if (rp.coeff_per_dot && (!rot_xshift || (x & 1))) {
+                                ka += (uint32_t)rp.dKAx;
+                                rot_coefficient(s, &rp, ka, &val, &tr);
+                            }
+                        }
+                    }
+                    for (int x = 0; x < w; x++) {
+                        int opaque = 0, dot_sp = 0, dot_code = -1, dot_msb = 1, dot_ccbit = 0;
+                        uint32_t col32;
+                        if (!ord[k].rot) {
+                            if (wmask && wmask[x]) continue;
+                            if (cfg[n].bitmap) {
+                                col32 = bitmap_pixel(s, &cfg[n], x, y, &opaque);
+                                dot_sp = cfg[n].sp_bit; dot_code = cfg[n].sp_code;
+                                dot_msb = cfg[n].color_msb;
+                                dot_ccbit = (VR(0x2C) >> (n * 8 + 4)) & 1;
+                            } else {
+                                col32 = cell_pixel(s, &ccfg[n], x, y, &opaque);
+                                dot_sp = ccfg[n].sp_bit; dot_code = ccfg[n].sp_code;
+                                dot_msb = ccfg[n].color_msb;
+                                dot_ccbit = ccfg[n].one_word ? ((ccfg[n].supp >> 8) & 1) : ((ccfg[n].pn_raw1 >> 12) & 1);
+                            }
+                        } else {
+                            int rx = x, ry = y;
+                            if (r_affine) {
+                                rx = (int)(((r_rx_acc >> 16) + rp.Xp) >> 10);
+                                ry = (int)(((r_ry_acc >> 16) + rp.Yp) >> 10);
+                                r_rx_acc += r_rx_inc;
+                                r_ry_acc += r_ry_inc;
+                            } else if (rp.present) {
+                                if (rtransparent[x]) continue;
+                                const int rot_x = x >> rot_xshift;
+                                int32_t sx = rXsp + rp.incX * rot_x;
+                                int32_t sy = rYsp + rp.incY * rot_x;
+                                int64_t kx = rp.kx, ky = rp.ky;
+                                int32_t xp = rp.Xp;
+                                if (rp.coeff_enable) {
+                                    if (rp.coeff_mode == 0 || rp.coeff_mode == 1) kx = rcoeff[x];
+                                    if (rp.coeff_mode == 0 || rp.coeff_mode == 2) ky = rcoeff[x];
+                                    if (rp.coeff_mode == 3) xp = (int32_t)((uint32_t)rcoeff[x] << 2);
+                                }
+                                rx = (int)((((kx * sx) >> 16) + xp) >> 10);
+                                ry = (int)((((ky * sy) >> 16) + rp.Yp) >> 10);
+                            }
+                            if (wmask && wmask[x]) continue;
+                            col32 = cell_pixel(s, &rbg0, rx, ry, &opaque);
+                            dot_sp = rbg0.sp_bit; dot_code = rbg0.sp_code;
+                            dot_msb = rbg0.color_msb;
+                            dot_ccbit = rbg0.one_word ? ((rbg0.supp >> 8) & 1) : ((rbg0.pn_raw1 >> 12) & 1);
+                        }
+                        if (!opaque) continue;
+                        int cmatch = dot_code < 0 || ((sfcode_reg >> (sfb * 8u + (unsigned)dot_code)) & 1u);
+                        int pcc = cen && (cmode == 0u || (cmode == 1u && dot_ccbit) ||
+                                          (cmode == 2u && dot_ccbit && cmatch) || (cmode == 3u && dot_msb));
+                        int pri = base_pri;
+                        if (sm == 1) pri = (pri & ~1) | dot_sp;
+                        else if (sm == 2) { pri &= ~1; if (dot_sp && dot_code >= 0) pri |= cmatch; }
+                        PUSH_LN565(x, n, pri, argb_to_rgb565(col32), pcc);
+                    }
+                }
+
+                if (bg565_fill) {
+                    size_t row_off = (size_t)y * (size_t)w;
+                    memcpy(g_bg565.c0 + row_off, ln_c0, (size_t)w * sizeof(uint16_t));
+                    memcpy(g_bg565.k0 + row_off, ln_k0, (size_t)w);
+                    memcpy(g_bg565.l0 + row_off, ln_l0, (size_t)w);
+                    if (cc_any) {
+                        memcpy(g_bg565.c1  + row_off, ln_c1,  (size_t)w * sizeof(uint16_t));
+                        memcpy(g_bg565.k1  + row_off, ln_k1,  (size_t)w);
+                        memcpy(g_bg565.l1  + row_off, ln_l1,  (size_t)w);
+                        memcpy(g_bg565.cc0 + row_off, ln_cc0, (size_t)w);
+                        g_bg565.line_cc[y] = (uint8_t)line_has_cc;
+                    }
+                }
+            do_sprites_565:
+                /* 3. Fast VDP1 sprite scanline pass (specialized SPCLMD=1 + 4px zero-skip).
+                 * Since sprites are the FINAL layer before epilogue, skip ln_k1/l1/c1/spr
+                 * writes on non-blended sprites and skip losing sprites unless ln_cc0[xi]! */
+                if (sp_line) {
+                    const uint8_t *fb_row = fb + (uint32_t)(y >> sp_yshift) * 1024u;
+                    unsigned sp_caos_base = spcaos << 8;
+                    int sp_max_x = (sp_xshift == 0 && w <= 512) ? w : ((512 << sp_xshift) < w ? (512 << sp_xshift) : w);
+                    if (sp_fast_clmd) {
+                        /* Ultra-fast 2-pixel-per-load path for SPCLMD=1, types 0..7 (Princess Crown!).
+                         * Bit 15 = direct RGB (sw=0); bit 15 clear = palette (sw=0), non-zero != transparent! */
+                        const uint8_t rgb_k   = sp_key_tab[0];
+                        const uint8_t rgb_pcc = sp_pcc_tab[0];
+                        const int cond_msb    = (sp_cond == 3u) && cc_en[6];
+                        int x = 0;
+                        #define DO_SP_PX(xi_, raw16_) do { \
+                            uint16_t _p = __builtin_bswap16((uint16_t)(raw16_)); \
+                            if (_p & 0x8000u) { \
+                                if (rgb_k) { \
+                                    if (rgb_k > ln_k0[(xi_)]) { \
+                                        uint16_t _col = rgb555_to_rgb565(_p); \
+                                        if (cc_any) { \
+                                            if (rgb_pcc) { \
+                                                ln_l1[(xi_)] = ln_l0[(xi_)]; ln_c1[(xi_)] = ln_c0[(xi_)]; \
+                                                ln_spr[(xi_)] = 0u; line_has_cc = 1; \
+                                            } \
+                                            ln_cc0[(xi_)] = rgb_pcc; \
+                                        } \
+                                        ln_k0[(xi_)] = rgb_k; ln_l0[(xi_)] = 6u; ln_c0[(xi_)] = _col; \
+                                    } else if (line_has_cc && ln_cc0[(xi_)] && rgb_k > ln_k1[(xi_)]) { \
+                                        ln_l1[(xi_)] = 6u; ln_c1[(xi_)] = rgb555_to_rgb565(_p); \
+                                    } \
+                                } \
+                            } else { \
+                                unsigned _cd = _p & sp_cmask; \
+                                unsigned _pidx = (_p >> sp_pshift) & sp_pmax; \
+                                if (__builtin_expect(_cd != sp_shadow_val, 1)) { \
+                                    uint8_t _sk = sp_key_tab[_pidx]; \
+                                    if (_sk) { \
+                                        if (_sk > ln_k0[(xi_)]) { \
+                                            unsigned _ci = (sp_caos_base + _cd) & 0x7FFu; \
+                                            if (cc_any) { \
+                                                uint8_t _spcc = cond_msb ? cram_msb_lut[_ci] : sp_pcc_tab[_pidx]; \
+                                                if (_spcc) { \
+                                                    ln_l1[(xi_)] = ln_l0[(xi_)]; ln_c1[(xi_)] = ln_c0[(xi_)]; \
+                                                    ln_spr[(xi_)] = (sp_cshift >= 0) ? (uint8_t)((_p >> sp_cshift) & sp_rmax) : 0u; \
+                                                    line_has_cc = 1; \
+                                                } \
+                                                ln_cc0[(xi_)] = _spcc; \
+                                            } \
+                                            ln_k0[(xi_)] = _sk; ln_l0[(xi_)] = 6u; ln_c0[(xi_)] = cram_lut565[_ci]; \
+                                        } else if (line_has_cc && ln_cc0[(xi_)] && _sk > ln_k1[(xi_)]) { \
+                                            unsigned _ci = (sp_caos_base + _cd) & 0x7FFu; \
+                                            ln_l1[(xi_)] = 6u; ln_c1[(xi_)] = cram_lut565[_ci]; \
+                                        } \
+                                    } \
+                                } else { \
+                                    int _spp = sp_prio_tab[_pidx]; \
+                                    if (_spp > 0) { \
+                                        if (!line_has_shadow) { memset(ln_sh_pri, 0, (size_t)w); line_has_shadow = 1; } \
+                                        ln_sh_pri[(xi_)] = (uint8_t)_spp; \
+                                        ln_sh_sw[(xi_)]  = 0u; \
+                                    } \
+                                } \
+                            } \
+                        } while (0)
+                        for (; x + 3 < sp_max_x; x += 4) {
+                            uint32_t w0, w1;
+                            memcpy(&w0, fb_row + (unsigned)x * 2u, 4u);
+                            memcpy(&w1, fb_row + (unsigned)x * 2u + 4u, 4u);
+                            if ((w0 | w1) == 0u) continue;
+                            if (w0) {
+                                uint16_t r0 = (uint16_t)(w0 & 0xFFFFu);
+                                uint16_t r1 = (uint16_t)(w0 >> 16);
+                                if (r0) DO_SP_PX(x,     r0);
+                                if (r1) DO_SP_PX(x + 1, r1);
+                            }
+                            if (w1) {
+                                uint16_t r2 = (uint16_t)(w1 & 0xFFFFu);
+                                uint16_t r3 = (uint16_t)(w1 >> 16);
+                                if (r2) DO_SP_PX(x + 2, r2);
+                                if (r3) DO_SP_PX(x + 3, r3);
+                            }
+                        }
+                        for (; x < sp_max_x; x++) {
+                            uint16_t raw_p;
+                            memcpy(&raw_p, fb_row + (unsigned)x * 2u, 2u);
+                            if (raw_p) DO_SP_PX(x, raw_p);
+                        }
+                        #undef DO_SP_PX
+                    } else {
+                    for (int x = 0; x < sp_max_x; x++) {
+                        if (sp_xshift == 0) {
+                            if ((x & 3) == 0 && x + 3 < sp_max_x) {
+                                uint32_t p0, p1;
+                                memcpy(&p0, fb_row + (unsigned)x * 2u, 4u);
+                                memcpy(&p1, fb_row + (unsigned)x * 2u + 4u, 4u);
+                                if ((p0 | p1) == 0u) { x += 3; continue; }
+                            } else if ((x & 1) == 0 && x + 1 < sp_max_x) {
+                                uint32_t pair;
+                                memcpy(&pair, fb_row + (unsigned)x * 2u, 4u);
+                                if (pair == 0u) { x++; continue; }
+                            }
+                        }
+                        uint32_t o = (uint32_t)(x >> sp_xshift) * 2u;
+                        uint16_t raw_p;
+                        memcpy(&raw_p, fb_row + o, 2u);
+                        uint16_t p = __builtin_bswap16(raw_p);
+                        if (p == 0u) continue;
+                        int pidx = 0, ridx = 0, sw = 0, spec = SP_TRANSPARENT, msb = 0;
+                        uint16_t col = 0;
+                        if (spclmd && (p & 0x8000u)) {
+                            if (sptype >= 8u) { if ((p & 0x00FFu) == 0u) continue; }
+                            else if (sptype >= 2u) { if (sp_use_win && (p & 0x7FFFu) == 0u) continue; }
+                            col = rgb555_to_rgb565(p);
+                            spec = SP_NORMAL;
+                            msb = 1;
+                        } else {
+                            unsigned cd = p & sp_cmask;
+                            pidx = (sp_pshift >= 0) ? (int)((p >> sp_pshift) & sp_pmax) : 0;
+                            ridx = (sp_cshift >= 0) ? (int)((p >> sp_cshift) & sp_rmax) : 0;
+                            sw   = sp_has_sw ? (int)((p >> 15) & 1u) : 0;
+                            spec = (sp_trans_cd ? (cd == 0u) : ((p & 0x7FFFu) == 0u)) ? SP_TRANSPARENT
+                                 : (cd == sp_shadow_val) ? SP_SHADOW : SP_NORMAL;
+                            if (sp_use_win && sp_win_en && sw != sp_win_inv) continue;
+                            unsigned ci = (sp_caos_base + cd) & 0x7FFu;
+                            col = cram_lut565[ci];
+                            if (sp_cond == 3u) msb = cram_msb_lut[ci];
+                        }
+                        int sp_p = (spec == SP_TRANSPARENT && !sw) ? 0 : sp_prio_tab[pidx];
+                        if (sp_p <= 0) continue;
+                        if (spec == SP_NORMAL) {
+                            int pcc = 0;
+                            if (cc_en[6]) {
+                                switch (sp_cond) {
+                                case 0:  pcc = sp_p <= (int)sp_nval; break;
+                                case 1:  pcc = sp_p == (int)sp_nval; break;
+                                case 2:  pcc = sp_p >= (int)sp_nval; break;
+                                default: pcc = msb;                  break;
+                                }
+                            }
+                            ln_spr[x] = (uint8_t)ridx;
+                            PUSH_LN565(x, 6, sp_p, col, pcc);
+                        }
+                        if (spec == SP_SHADOW || (!sp_use_win && sw)) {
+                            if (!line_has_shadow) {
+                                memset(ln_sh_pri, 0, (size_t)w);
+                                line_has_shadow = 1;
+                            }
+                            ln_sh_pri[x]  = (uint8_t)sp_p;
+                            ln_sh_sw[x]   = (uint8_t)sw;
+                        }
+                    }
+                    }
+                }
+
+                /* 4. Native RGB565 scanline output (zero ARGB->RGB565 conversion!). */
+                uint16_t *orow16 = out565 + (size_t)y * (size_t)dst_stride;
+                if ((!cc_any || !line_has_cc) && !line_has_shadow && !co_any) {
+                    memcpy(orow16, ln_c0, (size_t)w * sizeof(uint16_t));
+                } else if (!line_has_shadow && !co_any) {
+                    int x = 0;
+                    for (; x + 3 < w; x += 4) {
+                        uint32_t cc4;
+                        memcpy(&cc4, &ln_cc0[x], 4u);
+                        if (__builtin_expect(cc4 == 0u, 1)) {
+                            memcpy(&orow16[x], &ln_c0[x], 8u);
+                        } else {
+                            for (int j = 0; j < 4; j++) {
+                                int xi = x + j;
+                                uint16_t col = ln_c0[xi];
+                                if (ln_cc0[xi]) {
+                                    int rl = cc_second_ratio ? ln_l1[xi] : ln_l0[xi];
+                                    unsigned topw = (rl == 6) ? (31u - (unsigned)sp_ccr_tab[ln_spr[xi]]) : cc_topw[rl];
+                                    col = cc_blend565(col, ln_c1[xi], topw, cc_add);
+                                }
+                                orow16[xi] = col;
+                            }
+                        }
+                    }
+                    for (; x < w; x++) {
+                        uint16_t col = ln_c0[x];
+                        if (ln_cc0[x]) {
+                            int rl = cc_second_ratio ? ln_l1[x] : ln_l0[x];
+                            unsigned topw = (rl == 6) ? (31u - (unsigned)sp_ccr_tab[ln_spr[x]]) : cc_topw[rl];
+                            col = cc_blend565(col, ln_c1[x], topw, cc_add);
+                        }
+                        orow16[x] = col;
+                    }
+                } else {
+                    for (int x = 0; x < w; x++) {
+                        uint16_t col = ln_c0[x];
+                        int ly = ln_l0[x];
+                        if (cc_any && __builtin_expect(ln_cc0[x] != 0u, 0)) {
+                            int rl = cc_second_ratio ? ln_l1[x] : ly;
+                            unsigned topw = (rl == 6) ? (31u - (unsigned)sp_ccr_tab[ln_spr[x]]) : cc_topw[rl];
+                            col = cc_blend565(col, ln_c1[x], topw, cc_add);
+                        }
+                        if (__builtin_expect(line_has_shadow && ln_sh_pri[x] >= ((ln_k0[x] >> 3) & 7u) && ln_sh_pri[x] > 0, 0)) {
+                            int en = (ly == 6) ? ln_sh_sw[x] : shadow_en[ly];
+                            if (en) col = (uint16_t)((col >> 1) & 0x7BEFu);
+                        }
+                        if (__builtin_expect(co_nz[ly] != 0u, 0))
+                            col = (uint16_t)(co_lut_r[ly][col >> 11] |
+                                             co_lut_g[ly][(col >> 5) & 63u] |
+                                             co_lut_b[ly][col & 31u]);
+                        orow16[x] = col;
+                    }
+                }
+            }
+            if (!work_y) break;
+        }
+        if (bg565_fill && loc_cram_mask)
+            __sync_fetch_and_or(&g_bg565.fill_cram_mask, loc_cram_mask);
+        #undef PUSH_LN565
+        #undef VDP2_HAS_ZERO_BYTE
+        #undef VDP2_HAS_ZERO_NIBBLE
+        return rows_done;
+    }
+
+#ifndef __3DS__
+    if (fast_span) {
+        uint32_t ln_c0[704], ln_c1[704];
+        uint8_t  ln_k0[704], ln_k1[704], ln_l0[704], ln_l1[704];
+        uint8_t  ln_cc0[704], ln_spr[704];
+        uint8_t  ln_sh_pri[704], ln_sh_sw[704];
+
+        uint8_t co_nz[7];
+        int co_any = 0;
+        for (int q = 0; q < 7; q++) {
+            co_nz[q] = (uint8_t)(co[q][0] || co[q][1] || co[q][2]);
+            if (co_nz[q]) co_any = 1;
+        }
+        unsigned cc_mode_tab[5], sf_bank_tab[5];
+        uint16_t sfcode_reg = VR(0x26);
+        uint16_t ccmd_reg   = VR(0xEE);
+        uint16_t sfsel_reg  = VR(0x24);
+        for (int q = 0; q < 5; q++) {
+            cc_mode_tab[q] = (ccmd_reg >> (q * 2)) & 3u;
+            sf_bank_tab[q] = (sfsel_reg >> q) & 1u;
+        }
+        const uint8_t *vram = s->vdp2_vram;
+
+        #define PUSH_LN(xi, lyr, pri, col, pcc) do { \
+            uint8_t _k = SORT_KEY((lyr), (pri)); \
+            if (_k > ln_k0[(xi)]) { \
+                ln_k1[(xi)] = ln_k0[(xi)]; ln_l1[(xi)] = ln_l0[(xi)]; ln_c1[(xi)] = ln_c0[(xi)]; \
+                ln_k0[(xi)] = _k; ln_l0[(xi)] = (uint8_t)(lyr); ln_c0[(xi)] = (col); ln_cc0[(xi)] = (uint8_t)(pcc); \
+            } else if (_k > ln_k1[(xi)]) { \
+                ln_k1[(xi)] = _k; ln_l1[(xi)] = (uint8_t)(lyr); ln_c1[(xi)] = (col); \
+            } \
+        } while (0)
+
+        for (int y = y0; y < y1; y++) {
+            uint32_t backc = back_colour(s, y);
+            const uint8_t bk_key = SORT_KEY(5, 0);
+            const int sp_line = sp_on && (y >> sp_yshift) < 256;
+            int line_has_shadow = 0;
+
+            /* 1. Seed scanline with back screen (or cached BG if eligible & hit). */
+            if (bg_cache_hit) {
+                unsigned row_base = (unsigned)y * (unsigned)w;
+                for (int x = 0; x < w; x++) {
+                    unsigned oi = row_base + (unsigned)x;
+                    ln_k0[x] = bg_cache_sort[oi];
+                    ln_l0[x] = bg_cache_layer[oi];
+                    ln_c0[x] = bg_cache_col[oi];
+                    ln_k1[x] = bk_key; ln_l1[x] = 5; ln_c1[x] = backc;
+                    ln_cc0[x] = 0;
+                }
+            } else {
+                for (int x = 0; x < w; x++) {
+                    ln_k0[x] = ln_k1[x] = bk_key;
+                    ln_l0[x] = ln_l1[x] = 5;
+                    ln_c0[x] = ln_c1[x] = backc;
+                    ln_cc0[x] = 0;
+                }
+            }
+
+            /* 2. Background layers: tile-span renderer for 1:1 and zoomed 4bpp/8bpp cells! */
+            if (!bg_cache_hit) {
+                const int rot_y = y >> sp_yshift;
+                int32_t rXsp = 0, rYsp = 0;
+                if (rp.present) {
+                    int32_t xst = rp.Xst + rp.dXst * rot_y;
+                    int32_t yst = rp.Yst + rp.dYst * rot_y;
+                    rXsp = (int32_t)(((int64_t)rp.A * (xst - (rp.Px << 10)) +
+                                      (int64_t)rp.B * (yst - (rp.Py << 10)) +
+                                      (int64_t)rp.C * (rp.Zst - (rp.Pz << 10))) >> 10);
+                    rYsp = (int32_t)(((int64_t)rp.D * (xst - (rp.Px << 10)) +
+                                      (int64_t)rp.E * (yst - (rp.Py << 10)) +
+                                      (int64_t)rp.F * (rp.Zst - (rp.Pz << 10))) >> 10);
+                }
+
+                uint8_t max_k_drawn = bk_key;
+                for (int k = 0; k < nord; k++) {
+                    int n = ord[k].n;
+                    int base_pri = ord[k].pass;
+                    int sm = sp_mode[n];
+                    unsigned cmode = cc_mode_tab[n];
+                    unsigned sfb = sf_bank_tab[n];
+                    int cen = cc_en[n];
+                    int has_win = wl_bg[n];
+                    if (has_win) win_calc(s, &ws_bg[n], y, w, NULL, win_bg[n]);
+                    const uint8_t *wmask = has_win ? win_bg[n] : NULL;
+                    uint8_t prev_max_k = max_k_drawn;
+                    uint8_t lyr_max_k = SORT_KEY(n, (sm == 0) ? base_pri : (base_pri | 1));
+                    if (lyr_max_k > max_k_drawn) max_k_drawn = lyr_max_k;
+
+                    if (!ord[k].rot && !cfg[n].bitmap && !ccfg[n].bitmap &&
+                        !ccfg[n].vcell_on && ccfg[n].colours <= 1u) {
+                        cell_cfg *c = &ccfg[n];
+                        int lsc = c->lsc_on && y >= 0 && y < LS_MAXLINES;
+                        int32_t step_x = lsc ? c->ls_z[y] : c->zoom_h;
+                        int32_t base_fx = lsc ? ls_sext19(c->ls_x[y] + c->scroll_fx) : c->scroll_fx;
+                        int32_t base_fy = lsc ? ls_sext19(c->ls_y[y] + c->scroll_fy) : c->scroll_fy;
+                        int32_t sy = (base_fy + (lsc ? 0 : y * c->zoom_v)) >> 8;
+                        unsigned py = (unsigned)sy & c->spanh_mask;
+                        unsigned row_plane_base = (py >> c->ph_sh) * (unsigned)c->grid;
+                        unsigned iny = py & c->ph_mask;
+                        unsigned page_y_off = (iny >> 9) << c->planew_sh;
+                        unsigned pat_y_off  = ((iny & 511u) >> c->pat_sh) << c->ppp_sh;
+                        int cy_nf = (int)(iny & c->pat_mask);
+                        int cy_fl = (int)c->pat_mask - cy_nf;
+                        unsigned caos_base = c->caos << 8;
+                        uint32_t last_pn = 0xFFFFFFFFu;
+                        unsigned charaddr = 0, paladdr = 0;
+                        int flip = 0, spb = 0, ccbit = 0;
+                        int simple_pri_cc = (sm <= 1) && (!cen || cmode <= 1u);
+
+                        if (step_x == 0x100) {
+                            int32_t sx0 = base_fx >> 8;
+                            for (int x = 0; x < w; ) {
+                                unsigned px = (unsigned)(sx0 + x) & c->spanw_mask;
+                                unsigned rem = 8u - (px & 7u);
+                                if (x + (int)rem > w) rem = (unsigned)(w - x);
+                                unsigned plane = row_plane_base + (px >> c->pw_sh);
+                                if (plane >= 16u) plane = 15u;
+                                unsigned inx = px & c->pw_mask;
+                                uint32_t pnaddr = c->page[plane]
+                                                + (page_y_off + (inx >> 9)) * c->page_step
+                                                + (pat_y_off + ((inx & 511u) >> c->pat_sh)) * c->pn_step;
+                                if (pnaddr != last_pn) {
+                                    last_pn = pnaddr;
+                                    if (c->one_word) {
+                                        uint16_t t1 = vram16(s, pnaddr);
+                                        cell_decode_one_word(c, t1, &charaddr, &paladdr, &flip, &spb);
+                                        ccbit = (int)((c->supp >> 8) & 1u);
+                                    } else {
+                                        uint16_t t1 = vram16(s, pnaddr);
+                                        uint16_t t2 = vram16(s, pnaddr + 2u);
+                                        charaddr = (unsigned)(t2 & 0x7FFFu);
+                                        flip     = (int)((t1 & 0xC000u) >> 14);
+                                        spb      = (int)((t1 >> 13) & 1u);
+                                        ccbit    = (int)((t1 >> 12) & 1u);
+                                        paladdr  = (c->colours == 0u) ? (unsigned)((t1 & 0x7Fu) << 4)
+                                                                      : (unsigned)((t1 & 0x70u) << 4);
+                                    }
+                                    charaddr *= 0x20u;
+                                }
+                                int cy = (flip & 2) ? cy_fl : cy_nf;
+                                int cx0 = (int)(px & c->pat_mask);
+                                int cx_s = (flip & 1) ? ((int)c->pat_mask - cx0) : cx0;
+                                int cx_d = (flip & 1) ? -1 : 1;
+                                unsigned sub = (unsigned)(((cy >> 3) << c->cellsz_sh) + (cx_s >> 3));
+                                unsigned pal_base = (caos_base + paladdr) & 0x7FFu;
+                                int tile_pri = (sm == 1) ? ((base_pri & ~1) | spb) : base_pri;
+                                int tile_cc  = cen && (cmode == 0u || (cmode == 1u && ccbit));
+
+                                if (c->colours == 0u) {
+                                    const uint8_t *row = &vram[(charaddr + sub * 32u + (unsigned)(cy & 7) * 4u) & (VDP2_VRAM_SZ - 1u)];
+                                    uint32_t rw0;
+                                    memcpy(&rw0, row, 4u);
+                                    if (c->transparent && rw0 == 0u) {
+                                        x += (int)rem;
+                                        continue;
+                                    }
+                                    if (simple_pri_cc) {
+                                        uint8_t tk = SORT_KEY(n, tile_pri);
+                                        const uint32_t *pal = &cram_lut[pal_base];
+                                        int dom_first = (prev_max_k == bk_key);
+                                        int dom_above = (tk > prev_max_k);
+                                        if (rem == 8u && !has_win && (pal_base <= 0x7F0u)) {
+                                            /* Full 8-dot 4bpp span (unflipped & h-flipped):
+                                             * 4 byte loads, skips zero pairs, branchless when tk > prev_max_k! */
+                                            #define EMIT_4BPP_DOT(xi_, idx_) do { \
+                                                uint32_t _c = pal[(idx_)]; \
+                                                if (dom_first) { \
+                                                    ln_k0[(xi_)] = tk; ln_l0[(xi_)] = (uint8_t)n; \
+                                                    ln_c0[(xi_)] = _c; ln_cc0[(xi_)] = (uint8_t)tile_cc; \
+                                                } else if (dom_above) { \
+                                                    ln_k1[(xi_)] = ln_k0[(xi_)]; ln_l1[(xi_)] = ln_l0[(xi_)]; ln_c1[(xi_)] = ln_c0[(xi_)]; \
+                                                    ln_k0[(xi_)] = tk; ln_l0[(xi_)] = (uint8_t)n; \
+                                                    ln_c0[(xi_)] = _c; ln_cc0[(xi_)] = (uint8_t)tile_cc; \
+                                                } else if (tk > ln_k0[(xi_)]) { \
+                                                    ln_k1[(xi_)] = ln_k0[(xi_)]; ln_l1[(xi_)] = ln_l0[(xi_)]; ln_c1[(xi_)] = ln_c0[(xi_)]; \
+                                                    ln_k0[(xi_)] = tk; ln_l0[(xi_)] = (uint8_t)n; \
+                                                    ln_c0[(xi_)] = _c; ln_cc0[(xi_)] = (uint8_t)tile_cc; \
+                                                } else if (tk > ln_k1[(xi_)]) { \
+                                                    ln_k1[(xi_)] = tk; ln_l1[(xi_)] = (uint8_t)n; ln_c1[(xi_)] = _c; \
+                                                } \
+                                            } while (0)
+                                            if (!(flip & 1)) {
+                                                for (unsigned bp = 0; bp < 4u; bp++) {
+                                                    uint8_t b = row[bp];
+                                                    if (c->transparent && b == 0u) continue;
+                                                    int xi = x + (int)(bp * 2u);
+                                                    unsigned hi = (unsigned)(b >> 4);
+                                                    if (!c->transparent || hi) EMIT_4BPP_DOT(xi, hi);
+                                                    unsigned lo = b & 0x0Fu;
+                                                    xi++;
+                                                    if (!c->transparent || lo) EMIT_4BPP_DOT(xi, lo);
+                                                }
+                                            } else {
+                                                for (unsigned bp = 0; bp < 4u; bp++) {
+                                                    uint8_t b = row[3u - bp];
+                                                    if (c->transparent && b == 0u) continue;
+                                                    int xi = x + (int)(bp * 2u);
+                                                    unsigned lo = b & 0x0Fu;
+                                                    if (!c->transparent || lo) EMIT_4BPP_DOT(xi, lo);
+                                                    unsigned hi = (unsigned)(b >> 4);
+                                                    xi++;
+                                                    if (!c->transparent || hi) EMIT_4BPP_DOT(xi, hi);
+                                                }
+                                            }
+                                            #undef EMIT_4BPP_DOT
+                                        } else {
+                                            for (unsigned j = 0; j < rem; j++) {
+                                                int xi = x + (int)j;
+                                                if (wmask && wmask[xi]) continue;
+                                                int cx = cx_s + (int)j * cx_d;
+                                                uint8_t b = row[(cx & 7) >> 1];
+                                                unsigned idx = (cx & 1) ? (b & 0x0Fu) : (unsigned)(b >> 4);
+                                                if (c->transparent && !idx) continue;
+                                                uint32_t col = cram_lut[(pal_base + idx) & 0x7FFu];
+                                                if (tk > ln_k0[xi]) {
+                                                    ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi];
+                                                    ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n;
+                                                    ln_c0[xi] = col; ln_cc0[xi] = (uint8_t)tile_cc;
+                                                } else if (tk > ln_k1[xi]) {
+                                                    ln_k1[xi] = tk; ln_l1[xi] = (uint8_t)n; ln_c1[xi] = col;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        for (unsigned j = 0; j < rem; j++) {
+                                            int xi = x + (int)j;
+                                            if (wmask && wmask[xi]) continue;
+                                            int cx = cx_s + (int)j * cx_d;
+                                            uint8_t b = row[(cx & 7) >> 1];
+                                            unsigned idx = (cx & 1) ? (b & 0x0Fu) : (unsigned)(b >> 4);
+                                            if (c->transparent && !idx) continue;
+                                            unsigned ci = (pal_base + idx) & 0x7FFu;
+                                            unsigned code = (idx >> 1) & 7u;
+                                            int cmatch = (int)((sfcode_reg >> (sfb * 8u + code)) & 1u);
+                                            int pri = (sm == 2) ? ((base_pri & ~1) | (spb ? cmatch : 0)) : tile_pri;
+                                            int pcc = cen && (cmode == 0u || (cmode == 1u && ccbit) ||
+                                                              (cmode == 2u && ccbit && cmatch) ||
+                                                              (cmode == 3u && cram_msb_lut[ci]));
+                                            PUSH_LN(xi, n, pri, cram_lut[ci], pcc);
+                                        }
+                                    }
+                                } else {
+                                    const uint8_t *row = &vram[(charaddr + sub * 64u + (unsigned)(cy & 7) * 8u) & (VDP2_VRAM_SZ - 1u)];
+                                    uint32_t rw0, rw1;
+                                    memcpy(&rw0, row, 4u);
+                                    memcpy(&rw1, row + 4u, 4u);
+                                    if (c->transparent && (rw0 | rw1) == 0u) {
+                                        x += (int)rem;
+                                        continue;
+                                    }
+                                    if (simple_pri_cc) {
+                                        uint8_t tk = SORT_KEY(n, tile_pri);
+                                        const uint32_t *pal = &cram_lut[pal_base];
+                                        int pal_flat = (pal_base <= 0x700u);
+                                        for (unsigned j = 0; j < rem; j++) {
+                                            int xi = x + (int)j;
+                                            if (wmask && wmask[xi]) continue;
+                                            int cx = cx_s + (int)j * cx_d;
+                                            unsigned idx = row[cx & 7];
+                                            if (c->transparent && !idx) continue;
+                                            uint32_t col = pal_flat ? pal[idx] : cram_lut[(pal_base + idx) & 0x7FFu];
+                                            if (tk > ln_k0[xi]) {
+                                                ln_k1[xi] = ln_k0[xi]; ln_l1[xi] = ln_l0[xi]; ln_c1[xi] = ln_c0[xi];
+                                                ln_k0[xi] = tk; ln_l0[xi] = (uint8_t)n;
+                                                ln_c0[xi] = col; ln_cc0[xi] = (uint8_t)tile_cc;
+                                            } else if (tk > ln_k1[xi]) {
+                                                ln_k1[xi] = tk; ln_l1[xi] = (uint8_t)n; ln_c1[xi] = col;
+                                            }
+                                        }
+                                    } else {
+                                        for (unsigned j = 0; j < rem; j++) {
+                                            int xi = x + (int)j;
+                                            if (wmask && wmask[xi]) continue;
+                                            int cx = cx_s + (int)j * cx_d;
+                                            unsigned idx = row[cx & 7];
+                                            if (c->transparent && !idx) continue;
+                                            unsigned ci = (pal_base + idx) & 0x7FFu;
+                                            unsigned code = (idx >> 1) & 7u;
+                                            int cmatch = (int)((sfcode_reg >> (sfb * 8u + code)) & 1u);
+                                            int pri = (sm == 2) ? ((base_pri & ~1) | (spb ? cmatch : 0)) : tile_pri;
+                                            int pcc = cen && (cmode == 0u || (cmode == 1u && ccbit) ||
+                                                              (cmode == 2u && ccbit && cmatch) ||
+                                                              (cmode == 3u && cram_msb_lut[ci]));
+                                            PUSH_LN(xi, n, pri, cram_lut[ci], pcc);
+                                        }
+                                    }
+                                }
+                                x += (int)rem;
+                            }
+                            continue;
+                        } else {
+                            /* Zoomed 4bpp/8bpp cell fast path (avoids per-pixel cell_pixel!). */
+                            int32_t frac_x = base_fx;
+                            for (int x = 0; x < w; x++, frac_x += step_x) {
+                                if (wmask && wmask[x]) continue;
+                                unsigned px = (unsigned)(frac_x >> 8) & c->spanw_mask;
+                                unsigned plane = row_plane_base + (px >> c->pw_sh);
+                                if (plane >= 16u) plane = 15u;
+                                unsigned inx = px & c->pw_mask;
+                                uint32_t pnaddr = c->page[plane]
+                                                + (page_y_off + (inx >> 9)) * c->page_step
+                                                + (pat_y_off + ((inx & 511u) >> c->pat_sh)) * c->pn_step;
+                                if (pnaddr != last_pn) {
+                                    last_pn = pnaddr;
+                                    if (c->one_word) {
+                                        uint16_t t1 = vram16(s, pnaddr);
+                                        cell_decode_one_word(c, t1, &charaddr, &paladdr, &flip, &spb);
+                                        ccbit = (int)((c->supp >> 8) & 1u);
+                                    } else {
+                                        uint16_t t1 = vram16(s, pnaddr);
+                                        uint16_t t2 = vram16(s, pnaddr + 2u);
+                                        charaddr = (unsigned)(t2 & 0x7FFFu);
+                                        flip     = (int)((t1 & 0xC000u) >> 14);
+                                        spb      = (int)((t1 >> 13) & 1u);
+                                        ccbit    = (int)((t1 >> 12) & 1u);
+                                        paladdr  = (c->colours == 0u) ? (unsigned)((t1 & 0x7Fu) << 4)
+                                                                      : (unsigned)((t1 & 0x70u) << 4);
+                                    }
+                                    charaddr *= 0x20u;
+                                }
+                                int cy = (flip & 2) ? cy_fl : cy_nf;
+                                int cx = (int)(px & c->pat_mask);
+                                if (flip & 1) cx = (int)c->pat_mask - cx;
+                                unsigned sub = (unsigned)(((cy >> 3) << c->cellsz_sh) + (cx >> 3));
+                                unsigned idx;
+                                if (c->colours == 0u) {
+                                    uint8_t b = vram[(charaddr + sub * 32u + (unsigned)(cy & 7) * 4u + (unsigned)((cx & 7) >> 1)) & (VDP2_VRAM_SZ - 1u)];
+                                    idx = (cx & 1) ? (b & 0x0Fu) : (unsigned)(b >> 4);
+                                } else {
+                                    idx = vram[(charaddr + sub * 64u + (unsigned)(cy & 7) * 8u + (unsigned)(cx & 7)) & (VDP2_VRAM_SZ - 1u)];
+                                }
+                                if (c->transparent && !idx) continue;
+                                unsigned ci = (caos_base + paladdr + idx) & 0x7FFu;
+                                int tile_pri = (sm == 1) ? ((base_pri & ~1) | spb) : base_pri;
+                                if (simple_pri_cc) {
+                                    int tile_cc = cen && (cmode == 0u || (cmode == 1u && ccbit));
+                                    PUSH_LN(x, n, tile_pri, cram_lut[ci], tile_cc);
+                                } else {
+                                    unsigned code = (idx >> 1) & 7u;
+                                    int cmatch = (int)((sfcode_reg >> (sfb * 8u + code)) & 1u);
+                                    int pri = (sm == 2) ? ((base_pri & ~1) | (spb ? cmatch : 0)) : tile_pri;
+                                    int pcc = cen && (cmode == 0u || (cmode == 1u && ccbit) ||
+                                                      (cmode == 2u && ccbit && cmatch) ||
+                                                      (cmode == 3u && cram_msb_lut[ci]));
+                                    PUSH_LN(x, n, pri, cram_lut[ci], pcc);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+
+                    /* General layer fallback (bitmap, vcell, >8bpp cell, RBG0). */
+                    int64_t r_rx_acc = 0, r_ry_acc = 0, r_rx_inc = 0, r_ry_inc = 0;
+                    int r_affine = ord[k].rot && rp.present && !rp.coeff_enable && !rot_xshift;
+                    if (r_affine) {
+                        r_rx_acc = rp.kx * (int64_t)rXsp;
+                        r_ry_acc = rp.ky * (int64_t)rYsp;
+                        r_rx_inc = rp.kx * (int64_t)rp.incX;
+                        r_ry_inc = rp.ky * (int64_t)rp.incY;
+                    }
+                    int32_t rcoeff[704] = {0};
+                    uint8_t rtransparent[704] = {0};
+                    if (ord[k].rot && rp.coeff_enable) {
+                        uint32_t ka = rp.KA + (uint32_t)(rp.dKAst * rot_y);
+                        int32_t val = 0; uint8_t tr = 1;
+                        rot_coefficient(s, &rp, ka, &val, &tr);
+                        for (int x = 0; x < w; x++) {
+                            rcoeff[x] = val; rtransparent[x] = tr;
+                            if (rp.coeff_per_dot && (!rot_xshift || (x & 1))) {
+                                ka += (uint32_t)rp.dKAx;
+                                rot_coefficient(s, &rp, ka, &val, &tr);
+                            }
+                        }
+                    }
+                    for (int x = 0; x < w; x++) {
+                        int opaque = 0, dot_sp = 0, dot_code = -1, dot_msb = 1, dot_ccbit = 0;
+                        uint32_t col;
+                        if (!ord[k].rot) {
+                            if (wmask && wmask[x]) continue;
+                            if (cfg[n].bitmap) {
+                                col = bitmap_pixel(s, &cfg[n], x, y, &opaque);
+                                dot_sp = cfg[n].sp_bit; dot_code = cfg[n].sp_code;
+                                dot_msb = cfg[n].color_msb;
+                                dot_ccbit = (VR(0x2C) >> (n * 8 + 4)) & 1;
+                            } else {
+                                col = cell_pixel(s, &ccfg[n], x, y, &opaque);
+                                dot_sp = ccfg[n].sp_bit; dot_code = ccfg[n].sp_code;
+                                dot_msb = ccfg[n].color_msb;
+                                dot_ccbit = ccfg[n].one_word ? ((ccfg[n].supp >> 8) & 1) : ((ccfg[n].pn_raw1 >> 12) & 1);
+                            }
+                        } else {
+                            int rx = x, ry = y;
+                            if (r_affine) {
+                                rx = (int)(((r_rx_acc >> 16) + rp.Xp) >> 10);
+                                ry = (int)(((r_ry_acc >> 16) + rp.Yp) >> 10);
+                                r_rx_acc += r_rx_inc;
+                                r_ry_acc += r_ry_inc;
+                            } else if (rp.present) {
+                                if (rtransparent[x]) continue;
+                                const int rot_x = x >> rot_xshift;
+                                int32_t sx = rXsp + rp.incX * rot_x;
+                                int32_t sy = rYsp + rp.incY * rot_x;
+                                int64_t kx = rp.kx, ky = rp.ky;
+                                int32_t xp = rp.Xp;
+                                if (rp.coeff_enable) {
+                                    if (rp.coeff_mode == 0 || rp.coeff_mode == 1) kx = rcoeff[x];
+                                    if (rp.coeff_mode == 0 || rp.coeff_mode == 2) ky = rcoeff[x];
+                                    if (rp.coeff_mode == 3) xp = (int32_t)((uint32_t)rcoeff[x] << 2);
+                                }
+                                rx = (int)((((kx * sx) >> 16) + xp) >> 10);
+                                ry = (int)((((ky * sy) >> 16) + rp.Yp) >> 10);
+                            }
+                            if (wmask && wmask[x]) continue;
+                            col = cell_pixel(s, &rbg0, rx, ry, &opaque);
+                            dot_sp = rbg0.sp_bit; dot_code = rbg0.sp_code;
+                            dot_msb = rbg0.color_msb;
+                            dot_ccbit = rbg0.one_word ? ((rbg0.supp >> 8) & 1) : ((rbg0.pn_raw1 >> 12) & 1);
+                        }
+                        if (!opaque) continue;
+                        int cmatch = dot_code < 0 || ((sfcode_reg >> (sfb * 8u + (unsigned)dot_code)) & 1u);
+                        int pcc = cen && (cmode == 0u || (cmode == 1u && dot_ccbit) ||
+                                          (cmode == 2u && dot_ccbit && cmatch) || (cmode == 3u && dot_msb));
+                        int pri = base_pri;
+                        if (sm == 1) pri = (pri & ~1) | dot_sp;
+                        else if (sm == 2) { pri &= ~1; if (dot_sp && dot_code >= 0) pri |= cmatch; }
+                        PUSH_LN(x, n, pri, col, pcc);
+                    }
+                }
+
+                if (bg_cache_eligible) {
+                    unsigned row_base = (unsigned)y * (unsigned)w;
+                    for (int x = 0; x < w; x++) {
+                        unsigned oi = row_base + (unsigned)x;
+                        bg_cache_sort[oi]  = ln_k0[x];
+                        bg_cache_layer[oi] = ln_l0[x];
+                        bg_cache_col[oi]   = ln_c0[x];
+                    }
+                }
+            }
+
+            /* 3. Fast VDP1 sprite scanline pass (skips empty pairs in 1 check). */
+            if (sp_line) {
+                const uint8_t *fb_row = fb + (uint32_t)(y >> sp_yshift) * 1024u;
+                unsigned sp_caos_base = spcaos << 8;
+                int sp_max_x = (sp_xshift == 0 && w <= 512) ? w : ((512 << sp_xshift) < w ? (512 << sp_xshift) : w);
+                for (int x = 0; x < sp_max_x; x++) {
+                    if (sp_xshift == 0 && (x & 1) == 0 && x + 1 < sp_max_x) {
+                        uint32_t pair;
+                        memcpy(&pair, fb_row + (unsigned)x * 2u, 4u);
+                        if (pair == 0u) { x++; continue; }
+                    }
+                    uint32_t o = (uint32_t)(x >> sp_xshift) * 2u;
+                    uint16_t raw_p;
+                    memcpy(&raw_p, fb_row + o, 2u);
+                    uint16_t p = __builtin_bswap16(raw_p);
+                    if (p == 0u) continue;
+                    int pidx = 0, ridx = 0, sw = 0, spec = SP_TRANSPARENT, msb = 0;
+                    uint32_t col = 0;
+                    if (spclmd && (p & 0x8000u)) {
+                        if (sptype >= 8u) { if ((p & 0x00FFu) == 0u) continue; }
+                        else if (sptype >= 2u) { if (sp_use_win && (p & 0x7FFFu) == 0u) continue; }
+                        col = rgb555(p);
+                        spec = SP_NORMAL;
+                        msb = 1;
+                    } else {
+                        unsigned cd = p & sp_cmask;
+                        pidx = (sp_pshift >= 0) ? (int)((p >> sp_pshift) & sp_pmax) : 0;
+                        ridx = (sp_cshift >= 0) ? (int)((p >> sp_cshift) & sp_rmax) : 0;
+                        sw   = sp_has_sw ? (int)((p >> 15) & 1u) : 0;
+                        spec = (sp_trans_cd ? (cd == 0u) : ((p & 0x7FFFu) == 0u)) ? SP_TRANSPARENT
+                             : (cd == sp_shadow_val) ? SP_SHADOW : SP_NORMAL;
+                        if (sp_use_win && sp_win_en && sw != sp_win_inv) continue;
+                        unsigned ci = (sp_caos_base + cd) & 0x7FFu;
+                        col = cram_lut[ci];
+                        if (sp_cond == 3u) msb = cram_msb_lut[ci];
+                    }
+                    int sp_p = (spec == SP_TRANSPARENT && !sw) ? 0 : sp_prio_tab[pidx];
+                    if (sp_p <= 0) continue;
+                    if (spec == SP_NORMAL) {
+                        int pcc = 0;
+                        if (cc_en[6]) {
+                            switch (sp_cond) {
+                            case 0:  pcc = sp_p <= (int)sp_nval; break;
+                            case 1:  pcc = sp_p == (int)sp_nval; break;
+                            case 2:  pcc = sp_p >= (int)sp_nval; break;
+                            default: pcc = msb;                  break;
+                            }
+                        }
+                        ln_spr[x] = (uint8_t)ridx;
+                        PUSH_LN(x, 6, sp_p, col, pcc);
+                    }
+                    if (spec == SP_SHADOW || (!sp_use_win && sw)) {
+                        if (!line_has_shadow) {
+                            memset(ln_sh_pri, 0, (size_t)w);
+                            line_has_shadow = 1;
+                        }
+                        ln_sh_pri[x]  = (uint8_t)sp_p;
+                        ln_sh_sw[x]   = (uint8_t)sw;
+                    }
+                }
+            }
+
+            /* 4. Final scanline composite + direct ARGB or RGB565 output. */
+            if (!cc_any && !line_has_shadow && !co_any) {
+                if (out565) {
+                    uint16_t *drow = out565 + (size_t)y * (size_t)dst_stride;
+                    for (int x = 0; x < w; x++) drow[x] = argb_to_rgb565(ln_c0[x]);
+                } else {
+                    memcpy(out + (size_t)y * (size_t)w, ln_c0, (size_t)w * sizeof(uint32_t));
+                }
+            } else if (out565 && !line_has_shadow && !co_any) {
+                /* Fast 3DS RGB565 path when only color-calc is active (Princess Crown CC=0041). */
+                uint16_t *orow16 = out565 + (size_t)y * (size_t)dst_stride;
+                for (int x = 0; x < w; x++) {
+                    uint32_t col = ln_c0[x];
+                    if (__builtin_expect(ln_cc0[x] != 0u, 0)) {
+                        int rl = cc_second_ratio ? ln_l1[x] : ln_l0[x];
+                        unsigned topw = (rl == 6) ? (31u - (unsigned)sp_ccr_tab[ln_spr[x]]) : cc_topw[rl];
+                        col = cc_blend(col, ln_c1[x], topw, cc_add);
+                    }
+                    orow16[x] = argb_to_rgb565(col);
+                }
+            } else {
+                uint32_t *orow   = out    ? (out    + (size_t)y * (size_t)w) : NULL;
+                uint16_t *orow16 = out565 ? (out565 + (size_t)y * (size_t)dst_stride) : NULL;
+                for (int x = 0; x < w; x++) {
+                    uint32_t col = ln_c0[x];
+                    int ly = ln_l0[x];
+                    if (__builtin_expect(ln_cc0[x] != 0u, 0)) {
+                        int rl = cc_second_ratio ? ln_l1[x] : ly;
+                        unsigned topw = (rl == 6) ? (31u - (unsigned)sp_ccr_tab[ln_spr[x]]) : cc_topw[rl];
+                        col = cc_blend(col, ln_c1[x], topw, cc_add);
+                    }
+                    if (__builtin_expect(line_has_shadow && ln_sh_pri[x] >= ((ln_k0[x] >> 3) & 7u) && ln_sh_pri[x] > 0, 0)) {
+                        int en = (ly == 6) ? ln_sh_sw[x] : shadow_en[ly];
+                        if (en) col = 0xFF000000u | ((col >> 1) & 0x7F7F7Fu);
+                    }
+                    if (__builtin_expect(co_nz[ly] != 0u, 0))
+                        col = apply_offset(col, co[ly][0], co[ly][1], co[ly][2]);
+                    if (orow16) orow16[x] = argb_to_rgb565(col);
+                    else        orow[x]   = col;
+                }
+            }
+        }
+        #undef PUSH_LN
+
+        if (full_frame) {
+            if (bg_cache_eligible && !bg_cache_hit) {
+                bg_cache_sig = bg_sig;
+                bg_cache_valid = 1;
+            } else if (!bg_cache_eligible) {
+                bg_cache_valid = 0;
+            }
+        }
+        return y1 - y0;
+    }
+#endif
+
+    uint8_t  sp_winbit[704], sp_pri[704], sp_spec[704], sp_ratio[704];
+    uint8_t  sp_msb[704];
+    uint8_t  mesh_pri[704], mesh_spec[704], mesh_ratio[704], mesh_msb[704];
+    uint32_t sp_col[704];
+    uint32_t mesh_col[704];
+    int rows_done_slow = 0;
+    for (;;) {
+        int sy0, sy1;
+        if (work_y) {
+            if (preempt && *preempt) break;
+            sy0 = __sync_fetch_and_add(work_y, strip_h);
+            if (sy0 >= h) break;
+            sy1 = sy0 + strip_h;
+            if (sy1 > h) sy1 = h;
+            if (sy0 == 0) g_vdp2_last_fast = 0;
+        } else {
+            sy0 = y0; sy1 = y1;
+        }
+        rows_done_slow += (sy1 - sy0);
+    for (int y = sy0; y < sy1; y++) {
         uint32_t backc = back_colour(s, y);
         const int sp_line = sp_on && (y >> sp_yshift) < 256;
 
@@ -2100,15 +4314,18 @@ decode_mesh:
                 SORT_KEY(6, sp_pri[x]) > bg_max_key) {
                 uint32_t colour = apply_offset(sp_col[x], co[6][0], co[6][1], co[6][2]);
                 if (spdbg_on) win[6]++;
-                out[outi] = colour;
+                if (out565) out565[(size_t)y * (size_t)dst_stride + (size_t)x] = argb_to_rgb565(colour);
+                else        out[outi] = colour;
                 continue;
             }
 
+#ifndef __3DS__
             if (bg_cache_hit) {
                 k0 = bg_cache_sort[outi];
                 l0 = bg_cache_layer[outi];
                 c0 = bg_cache_col[outi];
             }
+#endif
 
             #define PUSH(lyr, pri, col) do {                                   \
                 uint8_t _k = SORT_KEY((lyr), (pri));                           \
@@ -2215,11 +4432,13 @@ decode_mesh:
                      printf("[pixeldbg] layer=%d rot=%d transparent\n", n, ord[k].rot);
                  }
             }
+#ifndef __3DS__
             if (bg_cache_eligible && !bg_cache_hit) {
                 bg_cache_sort[outi] = k0;
                 bg_cache_layer[outi] = (uint8_t)l0;
                 bg_cache_col[outi] = c0;
             }
+#endif
 
             /* A sprite pixel joins the stack only when it is a real colour:
              * shadow-pattern and window pixels have an effect but are not
@@ -2348,16 +4567,23 @@ decode_mesh:
                 win[l0]++;                      /* 0-3 NBG, 4 RBG0, 5 back, 6 sprite */
                 if (sp_pushed && l0 != 6) win[7]++;   /* drawn, then buried */
             }
-            out[outi] = colour;
+            if (out565) out565[(size_t)y * (size_t)dst_stride + (size_t)x] = argb_to_rgb565(colour);
+            else        out[outi] = colour;
         }
     }
-
-    if (bg_cache_eligible && !bg_cache_hit) {
-        bg_cache_sig = bg_sig;
-        bg_cache_valid = 1;
-    } else if (!bg_cache_eligible) {
-        bg_cache_valid = 0;
+        if (!work_y) break;
     }
+
+#ifndef __3DS__
+    if (full_frame) {
+        if (bg_cache_eligible && !bg_cache_hit) {
+            bg_cache_sig = bg_sig;
+            bg_cache_valid = 1;
+        } else if (!bg_cache_eligible) {
+            bg_cache_valid = 0;
+        }
+    }
+#endif
 
     if (spdbg_on) {
         static long long every = -1;
@@ -2399,4 +4625,37 @@ decode_mesh:
         }
         nth++;
     }
+    return rows_done_slow;
+}
+
+void vdp2_render(saturn *s, uint32_t *out, int w, int h, int force_on)
+{
+    vdp2_render_core(s, out, NULL, w, w, h, force_on, 0, h, 0, NULL, 0, NULL);
+}
+
+void vdp2_render_rgb565(saturn *s, uint16_t *out_rgb565, int dst_stride, int w, int h, int force_on)
+{
+    vdp2_render_core(s, NULL, out_rgb565, dst_stride, w, h, force_on, 0, h, 0, NULL, 0, NULL);
+}
+
+void vdp2_render_rgb565_rows(saturn *s, uint16_t *out_rgb565, int dst_stride,
+                             int w, int h, int force_on, int y0, int y1, int prepared)
+{
+    vdp2_render_core(s, NULL, out_rgb565, dst_stride, w, h, force_on, y0, y1, prepared, NULL, 0, NULL);
+}
+
+int vdp2_render_rgb565_worksteal(saturn *s, uint16_t *out_rgb565, int dst_stride,
+                                 int w, int h, int force_on, volatile int *next_y,
+                                 int strip_h, int stop_y)
+{
+    int y1 = (stop_y > 0 && stop_y < h) ? stop_y : h;
+    return vdp2_render_core(s, NULL, out_rgb565, dst_stride, w, h, force_on, 0, y1, 1, next_y, strip_h, NULL);
+}
+
+int vdp2_render_rgb565_worksteal_preempt(saturn *s, uint16_t *out_rgb565, int dst_stride,
+                                         int w, int h, int force_on, volatile int *next_y,
+                                         int strip_h, int stop_y, volatile int *preempt)
+{
+    int y1 = (stop_y > 0 && stop_y < h) ? stop_y : h;
+    return vdp2_render_core(s, NULL, out_rgb565, dst_stride, w, h, force_on, 0, y1, 1, next_y, strip_h, preempt);
 }

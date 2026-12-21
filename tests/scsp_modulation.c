@@ -6,6 +6,7 @@ static saturn s;
 static int failures;
 #define CHECK(x) do {if(!(x)){printf("FAIL line %d: %s\n",__LINE__,#x);failures++;}}while(0)
 void m68k_set_irq(m68k *m,int l,int v){(void)m;(void)l;(void)v;}
+void m68k_notify_ext(m68k *m){(void)m;}
 static void tick(void){int16_t l,r;scsp_render(&s,&l,&r);}
 static void reset(void){memset(&s,0,sizeof s);scsp_reset(&s);}
 static void voice(void){

@@ -60,6 +60,9 @@ void vdp1_gpu_fb_write(saturn *s, unsigned target, uint32_t byte_offset,
  * then swapchain transfer/presentation. */
 saturn_vk_renderer *saturn_vk_create(SDL_Window *window, saturn *s,
                                      char *error, size_t error_size);
+saturn_vk_renderer *saturn_vk_create_with_gpu(SDL_Window *window, saturn *s,
+                                              int gpu_preference,
+                                              char *error, size_t error_size);
 int  saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
                       char *error, size_t error_size);
 int  saturn_vk_present(saturn_vk_renderer *r, char *error, size_t error_size);
@@ -69,6 +72,9 @@ int saturn_vk_readback(saturn_vk_renderer *r, uint32_t *pixels, int width, int h
 /* Enhanced game image before the F1 panel, at the configured internal size. */
 int saturn_vk_readback_presented(saturn_vk_renderer *r,uint32_t *pixels,int width,int height,
                                char *error,size_t error_size);
+/* Final display post-processed image (sharp-bilinear, xBR, CRT, color), if active. */
+int saturn_vk_readback_display(saturn_vk_renderer *r,uint32_t *pixels,int *width,int *height,
+                               int max_width,int max_height,char *error,size_t error_size);
 int saturn_vk_replay_geometry(saturn_vk_renderer *r, saturn *s,
     const saturn_vk_vdp1_op *ops,unsigned count,int w,int h,char *error,size_t error_size);
 int saturn_vk_interpolation_enable(saturn_vk_renderer *r);
@@ -80,7 +86,12 @@ void saturn_vk_overlay_draw(saturn_vk_renderer *r,const game_overlay_draw_data *
 void saturn_vk_interpolation_stats(const saturn_vk_renderer *r,unsigned *matched,unsigned *span);
 int saturn_vk_interpolation_begin(saturn_vk_renderer *r,saturn *s,int w,int h,char *error,size_t size);
 int saturn_vk_interpolation_render(saturn_vk_renderer *r,saturn *s,float alpha,int w,int h,char *error,size_t size);
+/* Sync persistent GPU VDP1 framebuffers to/from CPU saturn state for save states. */
+int saturn_vk_sync_to_cpu(saturn_vk_renderer *r, saturn *s, char *error, size_t error_size);
+int saturn_vk_sync_from_cpu(saturn_vk_renderer *r, const saturn *s, char *error, size_t error_size);
 void saturn_vk_destroy(saturn_vk_renderer *r);
 const char *saturn_vk_device_name(const saturn_vk_renderer *r);
+int saturn_vk_is_integrated(const saturn_vk_renderer *r);
+int saturn_vk_uses_dxgi(const saturn_vk_renderer *r);
 
 #endif

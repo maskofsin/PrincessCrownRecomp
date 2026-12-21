@@ -25,11 +25,11 @@ static void quality_free_image(saturn_vk_renderer *r,VkImage image,VkImageView v
     if(memory)vkFreeMemory(r->device,memory,NULL);
 }
 
-static int quality_make_image(saturn_vk_renderer *r,unsigned scale,VkImage *image,
+static int quality_make_image_extent(saturn_vk_renderer *r,uint32_t w,uint32_t h,VkImage *image,
     VkImageView *view,VkDeviceMemory *memory,char *error,size_t error_size) {
     VkImageCreateInfo ci={VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType=VK_IMAGE_TYPE_2D;ci.format=VK_FORMAT_R8G8B8A8_UNORM;
-    ci.extent=(VkExtent3D){704u*scale,512u*scale,1};ci.mipLevels=ci.arrayLayers=1;
+    ci.extent=(VkExtent3D){w,h,1};ci.mipLevels=ci.arrayLayers=1;
     ci.samples=VK_SAMPLE_COUNT_1_BIT;ci.tiling=VK_IMAGE_TILING_OPTIMAL;
     ci.usage=VK_IMAGE_USAGE_STORAGE_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     VK_CHECK(vkCreateImage(r->device,&ci,NULL,image));
@@ -47,6 +47,56 @@ static int quality_make_image(saturn_vk_renderer *r,unsigned scale,VkImage *imag
     VK_CHECK(vkCreateImageView(r->device,&vi,NULL,view));
     return 1;
 fail:return 0;
+}
+
+static int quality_make_image(saturn_vk_renderer *r,unsigned scale,VkImage *image,
+    VkImageView *view,VkDeviceMemory *memory,char *error,size_t error_size) {
+    return quality_make_image_extent(r,704u*scale,512u*scale,image,view,memory,error,error_size);
+}
+
+static int ensure_post_pipeline(saturn_vk_renderer *r,char *error,size_t error_size) {
+    if(!r->post_desc_layout) {
+        VkDescriptorSetLayoutBinding bindings[2]={{0},{0}};
+        for(unsigned i=0;i<2;i++){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
+        VkDescriptorSetLayoutCreateInfo di={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};di.bindingCount=2;di.pBindings=bindings;
+        VK_CHECK(vkCreateDescriptorSetLayout(r->device,&di,NULL,&r->post_desc_layout));
+    }
+    if(!r->post_layout) {
+        VkPushConstantRange range={VK_SHADER_STAGE_COMPUTE_BIT,0,12u*sizeof(int32_t)};
+        VkPipelineLayoutCreateInfo pi={VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&r->post_desc_layout;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&range;
+        VK_CHECK(vkCreatePipelineLayout(r->device,&pi,NULL,&r->post_layout));
+    }
+    if(!r->post_pipeline&&!create_compute(r,"postprocess.comp.spv",r->post_layout,&r->post_pipeline,error,error_size))goto fail;
+    if(!r->post_desc_pool) {
+        VkDescriptorPoolSize size={VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,4};
+        VkDescriptorPoolCreateInfo pi={VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=2;pi.poolSizeCount=1;pi.pPoolSizes=&size;
+        VK_CHECK(vkCreateDescriptorPool(r->device,&pi,NULL,&r->post_desc_pool));
+    }
+    if(!r->post_desc) {
+        VkDescriptorSetLayout layouts[2]={r->post_desc_layout,r->post_desc_layout};
+        VkDescriptorSet sets[2];
+        VkDescriptorSetAllocateInfo ai={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=r->post_desc_pool;ai.descriptorSetCount=2;ai.pSetLayouts=layouts;
+        VK_CHECK(vkAllocateDescriptorSets(r->device,&ai,sets));
+        r->post_desc=sets[0];r->present_desc=sets[1];
+    }
+    return 1;
+fail:return 0;
+}
+
+static int present_resources(saturn_vk_renderer *r,int w,int h,char *error,size_t error_size) {
+    if(w<1)w=1;if(h<1)h=1;
+    if(!ensure_post_pipeline(r,error,error_size))return 0;
+    if(r->present_output && r->present_width==w && r->present_height==h)return 1;
+    VkImage image=VK_NULL_HANDLE;VkImageView view=VK_NULL_HANDLE;VkDeviceMemory memory=VK_NULL_HANDLE;
+    if(!quality_make_image_extent(r,(uint32_t)w,(uint32_t)h,&image,&view,&memory,error,error_size))goto fail;
+    VK_CHECK(vkDeviceWaitIdle(r->device));
+    quality_free_image(r,r->present_output,r->present_view,r->present_memory);
+    r->present_output=image;r->present_view=view;r->present_memory=memory;
+    r->present_width=w;r->present_height=h;r->present_output_ready=0;r->present_bound_src=VK_NULL_HANDLE;
+    return 1;
+fail:
+    quality_free_image(r,image,view,memory);
+    return 0;
 }
 
 static void quality_write_descriptor(saturn_vk_renderer *r,VkDescriptorSet set,int native_fb) {
@@ -77,27 +127,7 @@ static int quality_resources(saturn_vk_renderer *r,unsigned scale,char *error,si
     if(!quality_make_buffer(r,&fb,bytes,error,error_size)||!quality_make_buffer(r,&mesh,bytes,error,error_size)||
        !quality_make_image(r,scale,&image,&view,&memory,error,error_size)||
        !quality_make_image(r,scale,&resolved,&resolved_view,&resolved_memory,error,error_size))goto fail;
-    if(!r->post_desc_layout) {
-        VkDescriptorSetLayoutBinding bindings[2]={{0},{0}};
-        for(unsigned i=0;i<2;i++){bindings[i].binding=i;bindings[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;bindings[i].descriptorCount=1;bindings[i].stageFlags=VK_SHADER_STAGE_COMPUTE_BIT;}
-        VkDescriptorSetLayoutCreateInfo di={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};di.bindingCount=2;di.pBindings=bindings;
-        VK_CHECK(vkCreateDescriptorSetLayout(r->device,&di,NULL,&r->post_desc_layout));
-    }
-    if(!r->post_layout) {
-        VkPushConstantRange range={VK_SHADER_STAGE_COMPUTE_BIT,0,5u*sizeof(int32_t)};
-        VkPipelineLayoutCreateInfo pi={VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};pi.setLayoutCount=1;pi.pSetLayouts=&r->post_desc_layout;pi.pushConstantRangeCount=1;pi.pPushConstantRanges=&range;
-        VK_CHECK(vkCreatePipelineLayout(r->device,&pi,NULL,&r->post_layout));
-    }
-    if(!r->post_pipeline&&!create_compute(r,"postprocess.comp.spv",r->post_layout,&r->post_pipeline,error,error_size))goto fail;
-    if(!r->post_desc_pool) {
-        VkDescriptorPoolSize size={VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,2};
-        VkDescriptorPoolCreateInfo pi={VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pi.maxSets=1;pi.poolSizeCount=1;pi.pPoolSizes=&size;
-        VK_CHECK(vkCreateDescriptorPool(r->device,&pi,NULL,&r->post_desc_pool));
-    }
-    if(!r->post_desc) {
-        VkDescriptorSetAllocateInfo ai={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=r->post_desc_pool;ai.descriptorSetCount=1;ai.pSetLayouts=&r->post_desc_layout;
-        VK_CHECK(vkAllocateDescriptorSets(r->device,&ai,&r->post_desc));
-    }
+    if(!ensure_post_pipeline(r,error,error_size))goto fail;
     if(!r->quality_desc) {
         VkDescriptorSetLayout layouts[2]={r->desc_layout,r->desc_layout};VkDescriptorSet sets[2];
         VkDescriptorSetAllocateInfo ai={VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};ai.descriptorPool=r->desc_pool;ai.descriptorSetCount=2;ai.pSetLayouts=layouts;
@@ -109,7 +139,7 @@ static int quality_resources(saturn_vk_renderer *r,unsigned scale,char *error,si
     quality_free_image(r,r->quality_resolved,r->resolved_view,r->resolved_memory);
     r->quality_fb=fb;r->quality_mesh=mesh;r->quality_output=image;r->quality_view=view;r->quality_memory=memory;
     r->quality_resolved=resolved;r->resolved_view=resolved_view;r->resolved_memory=resolved_memory;
-    r->quality_capacity=scale;r->quality_ready=r->resolved_ready=0;
+    r->quality_capacity=scale;r->quality_ready=r->resolved_ready=0;r->present_bound_src=VK_NULL_HANDLE;
     quality_write_descriptor(r,r->quality_desc,0);quality_write_descriptor(r,r->quality_hold_desc,1);
     VkDescriptorImageInfo images[2]={{VK_NULL_HANDLE,view,VK_IMAGE_LAYOUT_GENERAL},{VK_NULL_HANDLE,resolved_view,VK_IMAGE_LAYOUT_GENERAL}};
     VkWriteDescriptorSet writes[2];memset(writes,0,sizeof writes);
@@ -133,6 +163,9 @@ int saturn_vk_set_quality(saturn_vk_renderer *r,const saturn_runtime_settings *s
             if(!saturn_vk_interpolation_enable(r)){set_error(error,size,"Presentation history allocation failed");return 0;}
             r->interpolate=interpolating;
         }
+    }
+    if(settings->present_filter==1||settings->pixel_upscaler||settings->crt_mode||settings->color_mode) {
+        if(!ensure_post_pipeline(r,error,size))return 0;
     }
     r->quality=*settings;return 1;
 }

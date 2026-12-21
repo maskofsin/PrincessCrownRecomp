@@ -400,27 +400,80 @@ void push_layer(int layer,int pri,vec3 col,
     else if(k>k2){k2=k;l2=layer;c2=col;}
 }
 
+shared uint sh_k0[16], sh_k1[16], sh_k2[16];
+shared int  sh_l0[16], sh_l1[16], sh_l2[16];
+shared vec3 sh_c0[16], sh_c1[16], sh_c2[16];
+shared uint sh_dotcc[16];
+
 void main()
 {
     ivec2 up=ivec2(gl_GlobalInvocationID.xy);int W=int(regs.d[256]),H=int(regs.d[257]);
     uint scale=clamp(regs.d[269],1u,8u),v1scale=clamp(regs.d[270],1u,8u);
-    if(up.x>=W*int(scale)||up.y>=H*int(scale))return;
+    bool in_bounds = (up.x < W*int(scale) && up.y < H*int(scale));
     ivec2 p=up/int(scale);vec2 sample_position=vec2(up)/float(scale);
     uint v1stride=512u*v1scale,v1pixels=FB_PIXELS*v1scale*v1scale;
     if(regs.d[261]!=0u){
+        if(!in_bounds)return;
         uvec2 samplev=uvec2(up)*v1scale/scale;
         uint sx=W>512?samplev.x>>1:samplev.x,sy=samplev.y,display=regs.d[258]&1u;
         uint raw=(sx<v1stride&&sy<256u*v1scale)?fb.d[display*v1pixels+sy*v1stride+sx]:0u;
         imageStore(scanout,up,vec4(rgb555(raw),1.0));return;
     }
-    uint bka=((((vr(0xac)&7u)<<16)|vr(0xae))*2u)+((vr(0xac)&0x8000u)!=0u?uint(p.y)*2u:0u);
-    vec3 back=rgb555(v16(bka));uint k0=1u,lmask=regs.d[260];int l0=5,l1=5,l2=5;vec3 c0=back,c1=back,c2=back;uint k1=1u,k2=1u;
     uint sptype=vr(0xe0)&15u;bool spclmd=(vr(0xe0)&0x20u)!=0u;uint display=regs.d[258]&1u;
+    bool spwin_enabled=(vr(0xe0)&0x10u)!=0u;
+    uint bgon=vr(0x20),prina=vr(0xf8),prinb=vr(0xfa),lmask=regs.d[260];
+    uint mzctl=vr(0x22);
+    int mzw=int(((mzctl>>8)&15u)+1u),mzh=int(((mzctl>>12)&15u)+1u);
+
+    /* At 2x/4x/8x, all scale*scale subpixels of a Saturn pixel share identical
+     * NBG0..3 and back-screen values whenever sprite-windowing is off. Compute
+     * them once per Saturn pixel per 8x8 workgroup and broadcast via shared RAM. */
+    bool can_share = (scale == 2u || scale == 4u || scale == 8u) && !spwin_enabled;
+    uint k0=1u,k1=1u,k2=1u;int l0=5,l1=5,l2=5;vec3 c0=vec3(0),c1=vec3(0),c2=vec3(0);
+    bool dotcc[7];
+    uint sp=0u,mp=0u;
+    bool spwin=false;
+
+    if (can_share) {
+        uint gdim = 8u / scale;
+        uint lx = gl_LocalInvocationID.x, ly = gl_LocalInvocationID.y;
+        uint slot = (ly / scale) * gdim + (lx / scale);
+        bool is_leader = ((lx & (scale - 1u)) == 0u) && ((ly & (scale - 1u)) == 0u);
+        if (in_bounds && is_leader) {
+            uint bka=((((vr(0xac)&7u)<<16)|vr(0xae))*2u)+((vr(0xac)&0x8000u)!=0u?uint(p.y)*2u:0u);
+            vec3 back=rgb555(v16(bka));
+            c0=back;c1=back;c2=back;
+            uint dmask=vr(0xec)&0x7fu;
+            for(int n=0;n<4;n++){
+                int pri=n<2?int((prina>>uint(n*8))&7u):int((prinb>>uint((n-2)*8))&7u);
+                if((bgon&(1u<<uint(n)))==0u||pri==0||(lmask&(1u<<uint(n)))==0u)continue;
+                uint wb=n<2?(vr(0xd0)>>uint(n*8)):(vr(0xd2)>>uint((n-2)*8));if(suppressed(wb,p.x,p.y,false,true))continue;
+                ivec2 samplep=p;
+                if((mzctl&(1u<<uint(n)))!=0u)samplep-=ivec2(samplep.x%mzw,samplep.y%mzh);
+                uint ch=n<2?(vr(0x28)>>uint(n*8)):(vr(0x2a)>>uint((n-2)*4));Dot d=(n<2&&(ch&2u)!=0u)?bitmap_dot(n,samplep,ch,vr(0x3c)):cell_dot(n,false,samplep);
+                if(d.opaque!=0){if(dot_color_calc(n,d))dmask|=(1u<<uint(n));else dmask&=~(1u<<uint(n));uint mode=(vr(0xea)>>uint(n*2))&3u;if(mode==1u)pri=(pri&~1)|d.sp;else if(mode==2u&&d.sp!=0&&d.code>=0){uint bank=(vr(0x24)>>uint(n))&1u;pri=(pri&~1)|int((vr(0x26)>>(bank*8u+uint(d.code)))&1u);}push_layer(n,pri,d.c,k0,l0,c0,k1,l1,c1,k2,l2,c2);}
+            }
+            sh_k0[slot]=k0;sh_k1[slot]=k1;sh_k2[slot]=k2;
+            sh_l0[slot]=l0;sh_l1[slot]=l1;sh_l2[slot]=l2;
+            sh_c0[slot]=c0;sh_c1[slot]=c1;sh_c2[slot]=c2;
+            sh_dotcc[slot]=dmask;
+        }
+        barrier();
+        if(!in_bounds)return;
+        k0=sh_k0[slot];k1=sh_k1[slot];k2=sh_k2[slot];
+        l0=sh_l0[slot];l1=sh_l1[slot];l2=sh_l2[slot];
+        c0=sh_c0[slot];c1=sh_c1[slot];c2=sh_c2[slot];
+        uint dmask=sh_dotcc[slot];
+        for(int q=0;q<7;q++)dotcc[q]=(dmask&(1u<<uint(q)))!=0u;
+    } else {
+        if(!in_bounds)return;
+    }
+
     uvec2 samplev=uvec2(up)*v1scale/scale;
     uint spx=W>512?samplev.x>>1:samplev.x;
     uint spy=samplev.y>>(((vr(0)&0xc0u)==0xc0u)?1u:0u);
     uint fi=display*v1pixels+spy*v1stride+spx;
-    uint sp=(spx<v1stride&&spy<256u*v1scale)?fb.d[fi]:0u,mp=(spx<v1stride&&spy<256u*v1scale)?meshfb.d[fi]:0u;
+    if(spx<v1stride&&spy<256u*v1scale){sp=fb.d[fi];if(regs.d[266]!=0u)mp=meshfb.d[fi];}
     const uint cmask[16]=uint[16](0x7ff,0x7ff,0x7ff,0x7ff,0x3ff,0x7ff,0x3ff,0x1ff,0x7f,0x3f,0x3f,0x3f,0xff,0xff,0xff,0xff);
     const int pshift[16]=int[16](14,13,14,13,13,12,12,12,7,7,6,-1,7,7,6,-1);
     const uint pbits[16]=uint[16](2,3,1,2,2,3,3,3,1,1,2,0,1,1,2,0);
@@ -437,19 +490,20 @@ void main()
     bool spnormal=sp!=0u&&(sprgb||cd!=((1u<<uint(sptype<8u?(sptype==4u||sptype==6u?10:sptype==7u?9:11):sptype==8u?7:sptype==9u||sptype==10u||sptype==11u?6:8))-2u));
     vec3 spcol=sprgb?rgb555(sp):cram_colour(((vr(0xe6)>>4)&7u)*256u+cd);
     uint prword=vr(0xf0u+(pi>>1)*2u),sppri=((pi&1u)!=0u?prword>>8:prword)&7u;
-    bool spwin=(vr(0xe0)&0x10u)!=0u&&sw;
-    uint bgon=vr(0x20),prina=vr(0xf8),prinb=vr(0xfa);
-    bool dotcc[7];for(int q=0;q<7;q++)dotcc[q]=(vr(0xec)&(1u<<uint(q)))!=0u;
-    uint mzctl=vr(0x22);
-    int mzw=int(((mzctl>>8)&15u)+1u),mzh=int(((mzctl>>12)&15u)+1u);
-    for(int n=0;n<4;n++){
-        int pri=n<2?int((prina>>uint(n*8))&7u):int((prinb>>uint((n-2)*8))&7u);
-        if((bgon&(1u<<uint(n)))==0u||pri==0||(lmask&(1u<<uint(n)))==0u)continue;
-        uint wb=n<2?(vr(0xd0)>>uint(n*8)):(vr(0xd2)>>uint((n-2)*8));if(suppressed(wb,p.x,p.y,spwin,true))continue;
-        ivec2 samplep=p;
-        if((mzctl&(1u<<uint(n)))!=0u)samplep-=ivec2(samplep.x%mzw,samplep.y%mzh);
-        uint ch=n<2?(vr(0x28)>>uint(n*8)):(vr(0x2a)>>uint((n-2)*4));Dot d=(n<2&&(ch&2u)!=0u)?bitmap_dot(n,samplep,ch,vr(0x3c)):cell_dot(n,false,samplep);
-        if(d.opaque!=0){dotcc[n]=dot_color_calc(n,d);uint mode=(vr(0xea)>>uint(n*2))&3u;if(mode==1u)pri=(pri&~1)|d.sp;else if(mode==2u&&d.sp!=0&&d.code>=0){uint bank=(vr(0x24)>>uint(n))&1u;pri=(pri&~1)|int((vr(0x26)>>(bank*8u+uint(d.code)))&1u);}push_layer(n,pri,d.c,k0,l0,c0,k1,l1,c1,k2,l2,c2);}
+    spwin=spwin_enabled&&sw;
+    if (!can_share) {
+        uint bka=((((vr(0xac)&7u)<<16)|vr(0xae))*2u)+((vr(0xac)&0x8000u)!=0u?uint(p.y)*2u:0u);
+        vec3 back=rgb555(v16(bka));c0=back;c1=back;c2=back;
+        for(int q=0;q<7;q++)dotcc[q]=(vr(0xec)&(1u<<uint(q)))!=0u;
+        for(int n=0;n<4;n++){
+            int pri=n<2?int((prina>>uint(n*8))&7u):int((prinb>>uint((n-2)*8))&7u);
+            if((bgon&(1u<<uint(n)))==0u||pri==0||(lmask&(1u<<uint(n)))==0u)continue;
+            uint wb=n<2?(vr(0xd0)>>uint(n*8)):(vr(0xd2)>>uint((n-2)*8));if(suppressed(wb,p.x,p.y,spwin,true))continue;
+            ivec2 samplep=p;
+            if((mzctl&(1u<<uint(n)))!=0u)samplep-=ivec2(samplep.x%mzw,samplep.y%mzh);
+            uint ch=n<2?(vr(0x28)>>uint(n*8)):(vr(0x2a)>>uint((n-2)*4));Dot d=(n<2&&(ch&2u)!=0u)?bitmap_dot(n,samplep,ch,vr(0x3c)):cell_dot(n,false,samplep);
+            if(d.opaque!=0){dotcc[n]=dot_color_calc(n,d);uint mode=(vr(0xea)>>uint(n*2))&3u;if(mode==1u)pri=(pri&~1)|d.sp;else if(mode==2u&&d.sp!=0&&d.code>=0){uint bank=(vr(0x24)>>uint(n))&1u;pri=(pri&~1)|int((vr(0x26)>>(bank*8u+uint(d.code)))&1u);}push_layer(n,pri,d.c,k0,l0,c0,k1,l1,c1,k2,l2,c2);}
+        }
     }
     int rpri=int(vr(0xfc)&7u);if((bgon&0x10u)!=0u&&rpri!=0&&(lmask&0x10u)!=0u&&((vr(0x2a)&0x200u)==0u)){
         uint wb=vr(0xd4)&0xffu;if(!suppressed(wb,p.x,p.y,spwin,true)){vec2 samplep=sample_position;if((mzctl&0x10u)!=0u)samplep=vec2(p-ivec2(p.x%mzw,p.y%mzh));bool visible;ivec2 rp=rotate_coord(samplep,visible);if(visible){Dot d=cell_dot(4,true,rp);if(d.opaque!=0){dotcc[4]=dot_color_calc(4,d);push_layer(4,rpri,d.c,k0,l0,c0,k1,l1,c1,k2,l2,c2);}}}

@@ -67,6 +67,10 @@ uint32_t m68k_run(m68k *m, uint32_t cycles);
 /* Raise an interrupt. `vector` < 0 requests autovectoring (24 + level). */
 void     m68k_set_irq(m68k *m, int level, int vector);
 
+/* Notify the 68000 core that external hardware (SH-2/DMA sound-RAM write,
+ * SCSP SCIPD transition, savestate load) modified observable state. */
+void     m68k_notify_ext(m68k *m);
+
 /* Disassemble one instruction for diagnostics; returns its length in bytes. */
 int      m68k_disasm(m68k *m, uint32_t pc, char *out, int outsz);
 

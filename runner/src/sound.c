@@ -48,9 +48,11 @@ void sound_set_on(saturn *s, int on)
         s->m68k_acc = 0;
         s->m68k_target = 0;
         s->sound_on = 1;
+#ifndef __3DS__
         if (getenv("SATURN_SNDDBG"))
             printf("[snd] SNDON: 68000 released, PC=%06X SP=%06X\n",
                    s->sound_cpu.pc, s->sound_cpu.a[7]);
+#endif
     } else if (!on) {
         s->sound_on = 0;
     }
@@ -108,12 +110,16 @@ static void wav_finish(void)
  * SH-2 observes shared sound RAM. */
 static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
 {
+#ifdef __3DS__
+    const int snddbg = 0;
+#else
     static int disabled = -1, snddbg = -1;
     if (disabled < 0) {
         disabled = getenv("SATURN_NOSOUND") != NULL;
         snddbg   = getenv("SATURN_SNDDBG")  != NULL;
     }
     if (disabled) return;
+#endif
 
     /* Run the 68000 for its share of the elapsed time. If it halts -- an
      * unimplemented opcode in a driver we don't cover yet -- the SCSP still
@@ -121,9 +127,17 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
      * taking the machine down with it. */
     if (s->sound_on && !s->sound_cpu.halted) {
         uint64_t whole;
+#ifdef __3DS__
+        /* 25836 / 65536 = 0.394226 vs 11.2896 / 28.63636 = 0.394240: avoids
+         * 64-bit software division (__aeabi_uldivmod) on ARM11. */
+        s->m68k_acc += (uint64_t)sh2_cycles * 25836u;
+        whole = s->m68k_acc >> 16;
+        s->m68k_acc &= 0xFFFFu;
+#else
         s->m68k_acc += (uint64_t)sh2_cycles * M68K_NUM;
         whole = s->m68k_acc / M68K_DEN;
         s->m68k_acc %= M68K_DEN;
+#endif
         s->m68k_target += whole;
         /* m68k_run completes the last instruction and can exceed its budget.
          * Compare against an absolute target so that overshoot is paid back
@@ -131,6 +145,13 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
          * SATURN_M68KOLD=1 restores the pre-target behaviour (run the raw
          * quotient every call, overshoot accumulates as overclock) for A/B. */
         {
+#ifdef __3DS__
+            if (s->sound_cpu.cycles < s->m68k_target) {
+                uint64_t due = s->m68k_target - s->sound_cpu.cycles;
+                uint32_t c = due > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)due;
+                m68k_run(&s->sound_cpu, c);
+            }
+#else
             static int oldpace = -1;
             if (oldpace < 0) oldpace = getenv("SATURN_M68KOLD") != NULL;
             if (oldpace) {
@@ -141,6 +162,7 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
                 uint32_t c = due > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)due;
                 m68k_run(&s->sound_cpu, c);
             }
+#endif
         }
     }
     if (snddbg && s->sound_on) {
@@ -174,6 +196,30 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
      * whether or not the 68000 does -- a slot the host key-oned directly still
      * has to play. */
     s->scsp_acc += (uint64_t)sh2_cycles << 16;
+#ifdef __3DS__
+    if (g_saturn_3ds_snd_mode == 2) {
+        /* Safe Audio OFF: keep 68000 + SCSP timers alive so game handshakes
+         * never hang, while skipping 100% of PCM voice mixing! */
+        int n_samp = 0;
+        while (s->scsp_acc >= SH2_PER_SAMPLE_FP) {
+            s->scsp_acc -= SH2_PER_SAMPLE_FP;
+            n_samp++;
+        }
+        if (n_samp > 0) scsp_advance_muted(s, n_samp);
+        return;
+    }
+    if (g_saturn_3ds_snd_mode == 1) {
+        /* 22.05 kHz half-rate batched slot-outer SCSP mode. */
+        const uint64_t step2 = SH2_PER_SAMPLE_FP * 2u;
+        int n_pairs = 0;
+        while (s->scsp_acc >= step2) {
+            s->scsp_acc -= step2;
+            n_pairs++;
+        }
+        if (n_pairs > 0) scsp_render_batch_22k(s, n_pairs);
+        return;
+    }
+#endif
     while (s->scsp_acc >= SH2_PER_SAMPLE_FP) {
         int16_t l, r;
         uint32_t next;
@@ -188,6 +234,7 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
                        (unsigned long long)s->master.cycles, l, r, "\n");
             }
         }
+#ifndef __3DS__
         /* SATURN_WAV=path: capture the mix to a RIFF/WAVE file. Counting
          * non-silent samples proves the chip is producing SOMETHING; only
          * listening to it, or measuring it, proves it is producing music
@@ -209,6 +256,7 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
                 wav_frames++;
             }
         }
+#endif
 
         next = (s->snd_wp + 1u) % SATURN_AUDIO_RING_FRAMES;
         if (next != s->snd_rp) {          /* drop rather than overwrite */
@@ -231,12 +279,16 @@ static void sound_run_exact(saturn *s, uint32_t sh2_cycles)
  * for deterministic A/B testing. */
 void sound_run(saturn *s, uint32_t sh2_cycles)
 {
+#ifdef __3DS__
+    const uint32_t batch = 16384u;
+#else
     static uint32_t batch;
     if (!batch) {
         const char *e = getenv("SATURN_SOUNDBATCH");
         batch = e ? (uint32_t)strtoul(e, NULL, 0) : 512u;
         if (batch < 128u) batch = 128u;
     }
+#endif
 
     s->sound_deferred += sh2_cycles;
     if (s->sound_deferred < batch) return;

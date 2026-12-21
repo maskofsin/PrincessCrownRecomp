@@ -10,7 +10,12 @@ SaturnRecomp is an experimental, clean-room Sega Saturn runtime and static-recom
 
 *The native Windows launcher. [Setup and play guide](docs/LAUNCHER.md).*
 
-The current playable path executes SH-2 code through the interpreter and its optimized fast path. The decoder and module-analysis foundation for ahead-of-time recompilation are present, but a complete public AOT emitter is not. The project name describes the destination; this README describes the current implementation without pretending it is finished.
+The runtime supports both the SH-2 fast-path interpreter and ahead-of-time (AOT) static recompilation (`saturnrecomp emit`) to C shards for Windows PC and **New Nintendo 3DS / New 2DS LL** (`libctru` / `citro3d` / `ndsp`). Based on upstream [SaturnRecomp](https://github.com/sonsegajp/SaturnRecomp).
+
+> **Experimental / Not Completely Tested:** Both the SH-2 AOT path and the New 3DS / New 2DS LL port are work-in-progress and have not been tested through a full playthrough. In short hardware tests on New 2DS LL, Princess Crown reaches nearly 100% speed, though heavier scenes and untested late-game areas may still dip or exhibit issues.
+
+- **Princess Crown PC AOT guide:** [docs/PRINCESS_CROWN.md](docs/PRINCESS_CROWN.md)
+- **New Nintendo 3DS / New 2DS LL port guide:** [docs/3DS_PORT.md](docs/3DS_PORT.md)
 
 ## No games or firmware are included
 
@@ -137,6 +142,8 @@ The renderer regressions include per-character VDP2 foreground priority, VDP1/us
 
 ## Documentation
 
+- [Princess Crown setup (PC & 3DS AOT)](docs/PRINCESS_CROWN.md)
+- [New Nintendo 3DS / New 2DS LL port](docs/3DS_PORT.md)
 - [Playing games through the launcher](docs/LAUNCHER.md)
 - [Setting up a game](docs/GAME_SETUP.md)
 - [Sonic 3D Blast setup](docs/SONIC_3D_BLAST.md)

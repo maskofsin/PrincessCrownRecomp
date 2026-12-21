@@ -1,7 +1,9 @@
 #version 450
 
-/* Presentation-only resolve and optional FXAA. Guest framebuffer values,
- * sprite priorities and emulated memory are never changed by this pass. */
+/* Presentation-only resolve, FXAA, sharp-bilinear scaling, pixel-art xBR
+ * edge smoothing, CRT scanlines/aperture mask, and color profiles. Guest
+ * framebuffer values, sprite priorities and emulated memory are never
+ * changed by this pass. */
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(rgba8, binding = 0) uniform readonly image2D source_image;
 layout(rgba8, binding = 1) uniform writeonly image2D destination_image;
@@ -10,7 +12,14 @@ layout(push_constant) uniform Presentation {
     int src_height;
     int dst_width;
     int dst_height;
-    int antialiasing;
+    int antialiasing;    /* stage 0: 0 off, 1 FXAA */
+    int stage;           /* 0 internal SSAA/FXAA resolve, 1 display post-process */
+    int present_filter;  /* 0 nearest, 1 sharp bilinear, 2 bilinear */
+    int pixel_upscaler;  /* 0 off, 1 xBR smooth pixel art */
+    int crt_mode;        /* 0 off, 1 scanlines, 2 CRT Trinitron + glow */
+    int color_mode;      /* 0 native, 1 vivid, 2 warm CRT */
+    int native_width;    /* native Saturn display width (e.g. 320) */
+    int native_height;   /* native Saturn display height (e.g. 224) */
 } presentation;
 
 ivec2 destination_size()
@@ -18,11 +27,21 @@ ivec2 destination_size()
     return max(ivec2(presentation.dst_width, presentation.dst_height), ivec2(1));
 }
 
+ivec2 source_size()
+{
+    return min(max(ivec2(presentation.src_width, presentation.src_height),
+                   ivec2(1)), imageSize(source_image));
+}
+
+vec4 load_src(ivec2 q, ivec2 src_sz)
+{
+    return imageLoad(source_image, clamp(q, ivec2(0), src_sz - 1));
+}
+
 vec4 resolved(ivec2 p)
 {
     ivec2 dst_size = destination_size();
-    ivec2 src_size = min(max(ivec2(presentation.src_width, presentation.src_height),
-                             ivec2(1)), imageSize(source_image));
+    ivec2 src_size = source_size();
     p = clamp(p, ivec2(0), dst_size - 1);
     /* The renderer uses either a 1:1 source or 2x on each axis for model
      * smoothing. Average all four coverage samples before edge detection. */
@@ -47,16 +66,167 @@ vec3 sample_resolved(vec2 p)
     return mix(top, bottom, weight.y);
 }
 
+vec3 sample_src_bilinear(vec2 coord, ivec2 src_sz)
+{
+    ivec2 base = ivec2(floor(coord));
+    vec2 w = fract(coord);
+    vec3 t = mix(load_src(base, src_sz).rgb, load_src(base + ivec2(1, 0), src_sz).rgb, w.x);
+    vec3 b = mix(load_src(base + ivec2(0, 1), src_sz).rgb,
+                 load_src(base + ivec2(1, 1), src_sz).rgb, w.x);
+    return mix(t, b, w.y);
+}
+
 float luma(vec3 rgb)
 {
     return dot(rgb, vec3(0.299, 0.587, 0.114));
 }
 
+float yuv_dist(vec3 a, vec3 b)
+{
+    vec3 d = abs(a - b);
+    float dy = dot(d, vec3(0.299, 0.587, 0.114));
+    float du = abs((a.b - b.b) - (a.g - b.g)) * 0.5;
+    float dv = abs((a.r - b.r) - (a.g - b.g)) * 0.5;
+    return dy * 2.0 + du + dv;
+}
+
+vec3 sample_sharp_bilinear(vec2 uv, ivec2 src_sz, ivec2 dst_sz)
+{
+    vec2 texel = uv * vec2(src_sz);
+    vec2 scale = max(vec2(dst_sz) / vec2(src_sz), vec2(1.0));
+    vec2 base = floor(texel);
+    vec2 f = fract(texel);
+    vec2 region = clamp((f - 0.5) * scale + 0.5, 0.0, 1.0);
+    return sample_src_bilinear(base + region - 0.5, src_sz);
+}
+
+/* Edge-directed pixel-art upscaler (xBR-style corner & 2:1 slope rounding).
+ * Smooths diagonal sprite and UI contours while preserving 1px outlines. */
+vec3 sample_xbr(vec2 uv, ivec2 src_sz, ivec2 dst_sz)
+{
+    vec2 texel = uv * vec2(src_sz);
+    ivec2 ip = ivec2(floor(texel));
+    vec2 fp = fract(texel);
+
+    int sx = fp.x >= 0.5 ? 1 : -1;
+    int sy = fp.y >= 0.5 ? 1 : -1;
+    float u = abs(fp.x - 0.5);
+    float v = abs(fp.y - 0.5);
+
+    vec3 E  = load_src(ip, src_sz).rgb;
+    vec3 Fq = load_src(ip + ivec2( sx,   0), src_sz).rgb;
+    vec3 Hq = load_src(ip + ivec2(  0,  sy), src_sz).rgb;
+    vec3 Iq = load_src(ip + ivec2( sx,  sy), src_sz).rgb;
+    vec3 Dq = load_src(ip + ivec2(-sx,   0), src_sz).rgb;
+    vec3 Bq = load_src(ip + ivec2(  0, -sy), src_sz).rgb;
+    vec3 Cq = load_src(ip + ivec2( sx, -sy), src_sz).rgb;
+    vec3 Gq = load_src(ip + ivec2(-sx,  sy), src_sz).rgb;
+
+    float dfh = yuv_dist(Fq, Hq);
+    float def = yuv_dist(E, Fq);
+    float deh = yuv_dist(E, Hq);
+
+    if (dfh < 0.20 && def > 0.10 && deh > 0.10) {
+        float w_e = yuv_dist(E, Cq) + yuv_dist(E, Gq)
+                  + yuv_dist(Iq, Fq) + yuv_dist(Iq, Hq) + 4.0 * dfh;
+        float w_fh = yuv_dist(Fq, Cq) + yuv_dist(Hq, Gq)
+                   + yuv_dist(E, Dq) + yuv_dist(E, Bq) + 4.0 * yuv_dist(E, Iq);
+        if (w_e < w_fh) {
+            float aa = clamp(float(src_sz.y) / float(dst_sz.y), 0.04, 0.22);
+            bool steep   = yuv_dist(Fq, Cq) < 0.16 && yuv_dist(Hq, Gq) > 0.18;
+            bool shallow = yuv_dist(Hq, Gq) < 0.16 && yuv_dist(Fq, Cq) > 0.18;
+            float metric = steep ? (2.0 * u + v) : (shallow ? (u + 2.0 * v) : (u + v));
+            float thresh = (steep || shallow) ? 0.75 : 0.50;
+            float blend_w = smoothstep(thresh - aa, thresh + aa, metric);
+            vec3 edge_col = def <= deh ? Fq : Hq;
+            if (dfh < 0.08) edge_col = 0.5 * (Fq + Hq);
+            return mix(E, edge_col, blend_w);
+        }
+    }
+    return E;
+}
+
+vec3 apply_color_profile(vec3 c, int mode)
+{
+    if (mode == 1) {
+        c = pow(max(c, vec3(0.0)), vec3(1.06));
+        float y = luma(c);
+        c = mix(vec3(y), c, 1.14);
+        return clamp(c, 0.0, 1.0);
+    }
+    if (mode == 2) {
+        c = pow(max(c, vec3(0.0)), vec3(1.12)) * vec3(1.03, 1.00, 0.94);
+        return clamp(c, 0.0, 1.0);
+    }
+    return c;
+}
+
+vec3 apply_crt(vec3 c, ivec2 p, vec2 uv, ivec2 src_sz, int crt_mode)
+{
+    int nat_h = max(presentation.native_height, 1);
+    float scan_y = fract(uv.y * float(nat_h)) - 0.5;
+    float y = luma(c);
+
+    if (crt_mode == 1) {
+        float sigma = mix(0.28, 0.43, y);
+        float beam = exp(-0.5 * (scan_y * scan_y) / (sigma * sigma));
+        return clamp(c * mix(0.68, 1.07, beam), 0.0, 1.0);
+    }
+
+    /* CRT Trinitron + subtle highlight glow (4 direct neighbor taps instead of
+     * 4x4 bilinear taps; keeps identical soft bloom at 4x fewer imageLoad calls). */
+    ivec2 sp = ivec2(floor(uv * vec2(src_sz)));
+    int gstep = max(src_sz.x / max(presentation.native_width, 1), 1);
+    vec3 n0 = load_src(sp + ivec2( gstep, 0), src_sz).rgb;
+    vec3 n1 = load_src(sp + ivec2(-gstep, 0), src_sz).rgb;
+    vec3 n2 = load_src(sp + ivec2(0,  gstep), src_sz).rgb;
+    vec3 n3 = load_src(sp + ivec2(0, -gstep), src_sz).rgb;
+    vec3 avg = 0.25 * (n0 + n1 + n2 + n3);
+    vec3 glow = max(avg - vec3(0.55), vec3(0.0)) * 0.24;
+
+    float sigma = mix(0.24, 0.41, y);
+    float beam = exp(-0.5 * (scan_y * scan_y) / (sigma * sigma));
+    vec3 lit = c * mix(0.60, 1.12, beam) + glow;
+
+    int slot = p.x % 3;
+    vec3 mask = slot == 0 ? vec3(1.05, 0.94, 0.96)
+              : slot == 1 ? vec3(0.95, 1.05, 0.95)
+                          : vec3(0.96, 0.94, 1.05);
+    lit *= mask;
+
+    vec2 centered = uv * 2.0 - 1.0;
+    float vig = clamp(1.0 - 0.07 * dot(centered, centered), 0.85, 1.0);
+    return clamp(lit * vig, 0.0, 1.0);
+}
+
 void main()
 {
     ivec2 p = ivec2(gl_GlobalInvocationID.xy);
-    if (any(greaterThanEqual(p, destination_size())) ||
+    ivec2 dst_sz = destination_size();
+    if (any(greaterThanEqual(p, dst_sz)) ||
         any(greaterThanEqual(p, imageSize(destination_image)))) return;
+
+    if (presentation.stage == 1) {
+        ivec2 src_sz = source_size();
+        vec2 uv = (vec2(p) + 0.5) / vec2(dst_sz);
+        vec3 col;
+        if (presentation.pixel_upscaler == 1) {
+            col = sample_xbr(uv, src_sz, dst_sz);
+        } else if (presentation.present_filter == 1) {
+            col = sample_sharp_bilinear(uv, src_sz, dst_sz);
+        } else if (presentation.present_filter == 2) {
+            col = sample_src_bilinear(uv * vec2(src_sz) - 0.5, src_sz);
+        } else {
+            col = load_src(ivec2(floor(uv * vec2(src_sz))), src_sz).rgb;
+        }
+        if (presentation.color_mode != 0)
+            col = apply_color_profile(col, presentation.color_mode);
+        if (presentation.crt_mode != 0)
+            col = apply_crt(col, p, uv, src_sz, presentation.crt_mode);
+        imageStore(destination_image, p, vec4(col, 1.0));
+        return;
+    }
+
     vec4 center = resolved(p);
     if (presentation.antialiasing == 0) {
         imageStore(destination_image, p, center);

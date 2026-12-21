@@ -151,6 +151,29 @@ static int path_is_mp3(const char *path)
 
 /* ------------------------------------------------------------------ open */
 
+static FILE *disc_ensure_fp(disc *d, int file_index)
+{
+    disc_file *df = &d->files[file_index];
+    if (df->fp) return df->fp;
+#ifdef __3DS__
+    /* Keep at most 2 handles open on 3DS (track 0 data + 1 active audio track)
+     * so multi-track CUE sheets never exhaust FSUSER file handles. */
+    if (file_index > 0) {
+        for (int i = 1; i < d->nfiles; i++) {
+            if (i != file_index && d->files[i].fp) {
+                fclose(d->files[i].fp);
+                d->files[i].fp = NULL;
+            }
+        }
+    }
+#endif
+    df->fp = fopen(df->path, "rb");
+#ifdef __3DS__
+    if (df->fp) setvbuf(df->fp, NULL, _IONBF, 0);
+#endif
+    return df->fp;
+}
+
 static int open_bin(disc *d, const char *path)
 {
     disc_file *df;
@@ -163,16 +186,26 @@ static int open_bin(disc *d, const char *path)
     df->size = (uint64_t)ftell(df->fp);
     fseek(df->fp, 0, SEEK_SET);
     df->is_mp3 = path_is_mp3(path);
+#ifdef __3DS__
+    if (d->nfiles > 0) {
+        fclose(df->fp);
+        df->fp = NULL;
+    } else {
+        setvbuf(df->fp, NULL, _IONBF, 0);
+    }
+#endif
     d->nfiles++;
     return 0;
 }
 
 /* Probe a file for 2352-byte sectors by looking for the sync pattern. */
-static uint32_t detect_sector_size(disc_file *df)
+static uint32_t detect_sector_size(disc *d, int file_index)
 {
     uint8_t buf[12];
-    if (fseek(df->fp, 0, SEEK_SET) != 0) return 2048;
-    if (fread(buf, 1, 12, df->fp) != 12) return 2048;
+    FILE *fp = disc_ensure_fp(d, file_index);
+    if (!fp) return 2048;
+    if (fseek(fp, 0, SEEK_SET) != 0) return 2048;
+    if (fread(buf, 1, 12, fp) != 12) return 2048;
     return memcmp(buf, SYNC12, 12) == 0 ? 2352u : 2048u;
 }
 
@@ -183,7 +216,8 @@ static void resolve_rel(const char *cue_path, const char *name, char *out, size_
     const char *bslash = strrchr(cue_path, '\\');
     const char *cut = slash > bslash ? slash : bslash;
     int absolute = name[0] == '/' || name[0] == '\\' ||
-                   (isalpha((unsigned char)name[0]) && name[1] == ':');
+                   (isalpha((unsigned char)name[0]) && name[1] == ':') ||
+                   strstr(name, ":/") != NULL;
     if (absolute) {
         snprintf(out, n, "%s", name);
     } else if (cut) {
@@ -341,7 +375,7 @@ int disc_open(disc *d, const char *path)
         memset(t, 0, sizeof(*t));
         t->num         = 1;
         t->mode        = TRACK_MODE1;
-        t->sector_size = detect_sector_size(&d->files[0]);
+        t->sector_size = detect_sector_size(d, 0);
         t->start_lba   = 0;
         d->ntracks     = 1;
     }
@@ -367,7 +401,16 @@ int disc_open(disc *d, const char *path)
      * Redbook audio is 2352 raw bytes per sector by definition -- letting the
      * probe demote it corrupts both the LBA arithmetic and the samples. */
     for (int i = 0; i < d->nfiles; i++) {
-        uint32_t ss = detect_sector_size(&d->files[i]);
+        int has_data = 0;
+        for (int t = 0; t < d->ntracks; t++)
+            if (d->tracks[t].file_index == i &&
+                d->tracks[t].mode != TRACK_AUDIO &&
+                d->tracks[t].sector_size != 2048) {
+                has_data = 1;
+                break;
+            }
+        if (!has_data) continue;
+        uint32_t ss = detect_sector_size(d, i);
         for (int t = 0; t < d->ntracks; t++)
             if (d->tracks[t].file_index == i &&
                 d->tracks[t].mode != TRACK_AUDIO &&
@@ -389,8 +432,117 @@ int disc_open(disc *d, const char *path)
     return 0;
 }
 
+#ifdef __3DS__
+/* 32-slot x 128 KB (4 MB) LRU aligned-block cache for New 3DS sdmc:
+ * - Unbuffered FILE* reads directly into aligned 128 KB cache slots (zero double-buffering).
+ * - Prevents simultaneous data + CD-DA reads from evicting each other and halves SDMC IPC calls.
+ * - Keeps 4 MB of hot rooms/scripts/dialogue/audio resident in New 3DS 256 MB FCRAM. */
+#define DISC_3DS_BLK_SHIFT 17u
+#define DISC_3DS_BLK_SIZE  (1u << DISC_3DS_BLK_SHIFT) /* 128 KB */
+#define DISC_3DS_CACHE_N   32u
+
+typedef struct {
+    const disc *owner;
+    int         fi;
+    uint64_t    blk_off;
+    size_t      len;
+    uint32_t    lru;
+} disc_3ds_slot;
+
+static uint8_t      *g_disc_cache_pool;
+static disc_3ds_slot g_disc_cache_meta[DISC_3DS_CACHE_N];
+static uint32_t      g_disc_cache_clock = 1u;
+
+static inline uint8_t *disc_cache_slot_ptr(unsigned idx)
+{
+    if (!g_disc_cache_pool)
+        g_disc_cache_pool = (uint8_t *)malloc((size_t)DISC_3DS_CACHE_N * DISC_3DS_BLK_SIZE);
+    return g_disc_cache_pool ? (g_disc_cache_pool + (size_t)idx * DISC_3DS_BLK_SIZE) : NULL;
+}
+
+static void disc_ra_invalidate(const disc *d)
+{
+    for (unsigned i = 0; i < DISC_3DS_CACHE_N; i++) {
+        if (!d || g_disc_cache_meta[i].owner == d) {
+            g_disc_cache_meta[i].owner = NULL;
+            g_disc_cache_meta[i].fi    = -1;
+            g_disc_cache_meta[i].len   = 0;
+            g_disc_cache_meta[i].lru   = 0;
+        }
+    }
+}
+
+static int disc_read_cached_one(disc *d, int file_index, uint64_t off, uint8_t *dst, size_t len)
+{
+    uint64_t blk_off = off & ~((uint64_t)DISC_3DS_BLK_SIZE - 1u);
+    size_t   in_blk  = (size_t)(off - blk_off);
+
+    unsigned victim = 0u;
+    uint32_t best_lru = 0xFFFFFFFFu;
+    for (unsigned i = 0; i < DISC_3DS_CACHE_N; i++) {
+        disc_3ds_slot *sl = &g_disc_cache_meta[i];
+        if (sl->owner == d && sl->fi == file_index && sl->blk_off == blk_off &&
+            in_blk + len <= sl->len) {
+            sl->lru = ++g_disc_cache_clock;
+            uint8_t *base = disc_cache_slot_ptr(i);
+            if (!base) break;
+            memcpy(dst, base + in_blk, len);
+            return 0;
+        }
+        if (sl->owner == NULL) {
+            victim = i;
+            best_lru = 0u;
+        } else if (sl->lru < best_lru) {
+            best_lru = sl->lru;
+            victim = i;
+        }
+    }
+
+    FILE *fp = disc_ensure_fp(d, file_index);
+    if (!fp) return -1;
+    uint8_t *slot_buf = disc_cache_slot_ptr(victim);
+    if (!slot_buf) {
+        if (fseek(fp, (long)off, SEEK_SET) != 0) return -1;
+        return fread(dst, 1, len, fp) == len ? 0 : -1;
+    }
+    if (fseek(fp, (long)blk_off, SEEK_SET) != 0) return -1;
+    size_t got = fread(slot_buf, 1, DISC_3DS_BLK_SIZE, fp);
+    if (got < in_blk + len) {
+        g_disc_cache_meta[victim].owner = NULL;
+        g_disc_cache_meta[victim].len   = 0;
+        return -1;
+    }
+    g_disc_cache_meta[victim].owner   = d;
+    g_disc_cache_meta[victim].fi      = file_index;
+    g_disc_cache_meta[victim].blk_off = blk_off;
+    g_disc_cache_meta[victim].len     = got;
+    g_disc_cache_meta[victim].lru     = ++g_disc_cache_clock;
+    memcpy(dst, slot_buf + in_blk, len);
+    return 0;
+}
+
+static int disc_read_cached(disc *d, int file_index, uint64_t off, void *dst, size_t len)
+{
+    uint8_t *out = (uint8_t *)dst;
+    while (len > 0) {
+        size_t in_blk = (size_t)(off & (DISC_3DS_BLK_SIZE - 1u));
+        size_t chunk  = DISC_3DS_BLK_SIZE - in_blk;
+        if (chunk > len) chunk = len;
+        if (disc_read_cached_one(d, file_index, off, out, chunk) != 0)
+            return -1;
+        off += chunk;
+        out += chunk;
+        len -= chunk;
+    }
+    return 0;
+}
+#endif
+
 void disc_close(disc *d)
 {
+#ifdef __3DS__
+    disc_ra_invalidate(d);
+#endif
     for (int i = 0; i < d->nfiles; i++) {
 #ifdef _WIN32
         if (d->files[i].audio_decoder && mp3.ready) {
@@ -463,14 +615,26 @@ int disc_read_sector(disc *d, uint32_t lba, void *out2048, track_mode *out_mode)
     if (t->sector_size == 2048) {
         off = (uint64_t)file_lba * 2048u;
         if (off + 2048 > df->size) return -1;
-        if (fseek(df->fp, (long)off, SEEK_SET) != 0) return -1;
-        return fread(out2048, 1, 2048, df->fp) == 2048 ? 0 : -1;
+#ifdef __3DS__
+        return disc_read_cached(d, t->file_index, off, out2048, 2048);
+#else
+        FILE *fp = disc_ensure_fp(d, t->file_index);
+        if (!fp) return -1;
+        if (fseek(fp, (long)off, SEEK_SET) != 0) return -1;
+        return fread(out2048, 1, 2048, fp) == 2048 ? 0 : -1;
+#endif
     }
 
     off = (uint64_t)file_lba * 2352u;
     if (off + 2352 > df->size) return -1;
-    if (fseek(df->fp, (long)off, SEEK_SET) != 0) return -1;
-    if (fread(raw, 1, 2352, df->fp) != 2352) return -1;
+#ifdef __3DS__
+    if (disc_read_cached(d, t->file_index, off, raw, 2352) != 0) return -1;
+#else
+    FILE *fp = disc_ensure_fp(d, t->file_index);
+    if (!fp) return -1;
+    if (fseek(fp, (long)off, SEEK_SET) != 0) return -1;
+    if (fread(raw, 1, 2352, fp) != 2352) return -1;
+#endif
 
     /* Detect the real mode from the sector itself; cue sheets lie. */
     if (memcmp(raw, SYNC12, 12) != 0) {
@@ -532,8 +696,14 @@ int disc_read_raw(disc *d, uint32_t lba, void *out2352)
     }
     off = (uint64_t)file_lba * 2352u;
     if (off + 2352 > df->size) return -1;
-    if (fseek(df->fp, (long)off, SEEK_SET) != 0) return -1;
-    return fread(out2352, 1, 2352, df->fp) == 2352 ? 0 : -1;
+#ifdef __3DS__
+    return disc_read_cached(d, t->file_index, off, out2352, 2352);
+#else
+    FILE *fp = disc_ensure_fp(d, t->file_index);
+    if (!fp) return -1;
+    if (fseek(fp, (long)off, SEEK_SET) != 0) return -1;
+    return fread(out2352, 1, 2352, fp) == 2352 ? 0 : -1;
+#endif
 }
 
 size_t disc_read(disc *d, uint32_t lba, void *out, size_t size)

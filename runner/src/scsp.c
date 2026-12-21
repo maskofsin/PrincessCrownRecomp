@@ -138,6 +138,7 @@ static void key_exec(saturn *s)
              * SCSP-KYONEX trace prints, so the two streams can be diffed slot
              * by slot. A sound effect that never fires shows up as a slot Ymir
              * keys on and we do not; a wrong loop range shows up here too. */
+#ifndef __3DS__
             if (getenv("SATURN_KEYLOG")) {
                 uint16_t r4  = s->scsp_reg[((i * 0x20u) + 4u) >> 1];   /* LSA */
                 uint16_t r6  = s->scsp_reg[((i * 0x20u) + 6u) >> 1];   /* LEA */
@@ -157,6 +158,7 @@ static void key_exec(saturn *s)
                        (unsigned)((s->scsp_reg[(i*0x20u+0x14u)>>1]>>3)&15u),
                        (unsigned long long)s->master.cycles);
             }
+#endif
             sl->active  = 1;
             sl->sa      = sa;
             sl->pos     = 0;
@@ -289,11 +291,13 @@ void scsp_write(saturn *s, uint32_t off, uint16_t v)
         s->dsp.madrs[(off - 0x780u) >> 1] = v;
     }
 
+#ifndef __3DS__
     if (getenv("SATURN_DSPPROBE")) {
         if (off >= 0x800u && off <= 0xBFFu) s->dsp_mpro_writes++;
         else if (off >= 0x700u && off <= 0x77Fu) s->dsp_coef_writes++;
         else if (off >= 0x780u && off <= 0x7BFu) s->dsp_madrs_writes++;
     }
+#endif
 
     if (off >= 0x418u && off <= 0x41Cu && !(off & 1u))
         s->scsp_timer_reload[(off - 0x418u) >> 1] = 1;
@@ -336,12 +340,17 @@ void scsp_write8(saturn *s, uint32_t off, uint8_t v)
 
 static void scsp_raise(saturn *s, int bit)
 {
-    s->scsp_reg[R_SCIPD >> 1] |= (uint16_t)(1u << bit);
+    uint16_t mask = (uint16_t)(1u << bit);
+    uint16_t prev = s->scsp_reg[R_SCIPD >> 1];
+    if (!(prev & mask)) {
+        s->scsp_reg[R_SCIPD >> 1] = (uint16_t)(prev | mask);
+        m68k_notify_ext(&s->sound_cpu);
+    }
     /* Only re-derive the 68000's IPL level if this source is actually
      * enabled. The one-per-sample interrupt fires 44,100 times a second and
      * almost no driver enables it, so walking the 11-entry level table every
      * time was pure overhead -- it cost more than the whole PCM mixer. */
-    if (s->scsp_reg[R_SCIEB >> 1] & (uint16_t)(1u << bit))
+    if (s->scsp_reg[R_SCIEB >> 1] & mask)
         scsp_update_irq(s);
 }
 
@@ -367,8 +376,53 @@ static void scsp_timers_tick(saturn *s)
         }
         if (s->scsp_timer[i] == 0xFF) scsp_raise(s, SCSP_INTR_TIMER_A + i);
     }
+#ifdef __3DS__
+    /* Sample interrupt (bit 10) fires 44,100x/sec and is almost never enabled;
+     * skip scsp_raise() once bit 10 is already pending and masked. */
+    if (!((s->scsp_reg[R_SCIPD >> 1] & (1u << SCSP_INTR_SAMPLE)) &&
+         !(s->scsp_reg[R_SCIEB >> 1] & (1u << SCSP_INTR_SAMPLE))))
+        scsp_raise(s, SCSP_INTR_SAMPLE);
+#else
     scsp_raise(s, SCSP_INTR_SAMPLE);
+#endif
 }
+
+#if defined(__3DS__) || defined(SATURN_TEST_3DS_SCSP)
+/* O(1) batched SCSP timer advance over `n_samples` 44.1 kHz ticks:
+ * mathematically identical to calling scsp_timers_tick(s) n_samples times,
+ * avoiding 735x/field per-sample loops in 22k batched & muted modes! */
+static void scsp_timers_advance_n(saturn *s, int n_samples)
+{
+    if (n_samples <= 0) return;
+    uint64_t ctr0 = s->scsp_sample_ctr;
+    uint64_t ctr1 = ctr0 + (uint64_t)n_samples;
+    s->scsp_sample_ctr = ctr1;
+    for (int i = 0; i < 3; i++) {
+        uint16_t reg = s->scsp_reg[(0x418u + (uint32_t)i * 2u) >> 1];
+        uint32_t pre = (reg >> 8) & 7u;
+        uint32_t ticks = (uint32_t)((ctr1 >> pre) - (ctr0 >> pre));
+        if (!ticks) continue;
+        uint8_t val = s->scsp_timer[i];
+        int fire = 0;
+        if (s->scsp_timer_reload[i]) {
+            val = (uint8_t)(reg & 0xFFu);
+            s->scsp_timer_reload[i] = 0;
+            if (val == 0xFFu) fire = 1;
+            ticks--;
+        }
+        if (ticks) {
+            uint32_t dist = (uint32_t)(0xFFu - val);
+            if ((dist > 0u && ticks >= dist) || ticks >= 256u) fire = 1;
+            val = (uint8_t)(val + ticks);
+        }
+        s->scsp_timer[i] = val;
+        if (fire) scsp_raise(s, SCSP_INTR_TIMER_A + i);
+    }
+    if (!((s->scsp_reg[R_SCIPD >> 1] & (1u << SCSP_INTR_SAMPLE)) &&
+         !(s->scsp_reg[R_SCIEB >> 1] & (1u << SCSP_INTR_SAMPLE))))
+        scsp_raise(s, SCSP_INTR_SAMPLE);
+}
+#endif
 
 /* Pitch. FNS bit 10 is stored inverted by the SCSP. Ymir keeps the decoded
  * value as `rawFNS ^ 0x400`; at OCT=0 that value is already the phase step in
@@ -580,6 +634,15 @@ static void env_tick(saturn *s, int i, scsp_slot *sl)
     }
 }
 
+static inline void env_tick_half_rate(saturn *s, int i, scsp_slot *sl)
+{
+    s->scsp_sample_ctr--;
+    env_tick(s, i, sl);
+    s->scsp_sample_ctr++;
+    if (sl->active || sl->phase != SCSP_ENV_RELEASE)
+        env_tick(s, i, sl);
+}
+
 /* One output sample pair, 16-bit signed. */
 /* ------------------------------------------------------------------ CDDA
  * The CD block calls this with one raw 2352-byte audio sector. Ymir's
@@ -600,12 +663,15 @@ uint32_t scsp_cdda_push(saturn *s, const uint8_t *sector2352)
      * heard to jump forwards. Ymir never hits this because ReceiveCDDA is
      * only ever called when the drive has decided there is room; dropping the
      * sector here is the same contract stated defensively. */
-    len = (s->cdda_wp + CDDA_RING - s->cdda_rp) % CDDA_RING;
+    len = (s->cdda_wp >= s->cdda_rp)
+        ? (s->cdda_wp - s->cdda_rp)
+        : (s->cdda_wp + CDDA_RING - s->cdda_rp);
     if (len + 2352u >= CDDA_RING) {
         s->cdda_over++;
         return 3u;                  /* "full": tell the drive to hold off */
     }
 
+#ifndef __3DS__
     /* SATURN_CDDADUMP=path: the exact byte stream handed to the mixer. Diffing
      * it against the track file on disc separates "the drive delivered the
      * wrong sectors" from "the mixer consumed them at the wrong rate", which
@@ -619,18 +685,28 @@ uint32_t scsp_cdda_push(saturn *s, const uint8_t *sector2352)
         }
         if (dump) fwrite(sector2352, 1, 2352, dump);
     }
+#endif
 
-    for (n = 0; n < 2352u; n++) {
-        s->cdda[s->cdda_wp] = sector2352[n];
-        s->cdda_wp = (s->cdda_wp + 1u) % CDDA_RING;
+    {
+        uint32_t tail = CDDA_RING - s->cdda_wp;
+        if (tail >= 2352u) {
+            memcpy(s->cdda + s->cdda_wp, sector2352, 2352u);
+            s->cdda_wp += 2352u;
+            if (s->cdda_wp >= CDDA_RING) s->cdda_wp = 0u;
+        } else {
+            memcpy(s->cdda + s->cdda_wp, sector2352, tail);
+            memcpy(s->cdda, sector2352 + tail, 2352u - tail);
+            s->cdda_wp = 2352u - tail;
+        }
     }
+    (void)n;
     s->cdda_pushed++;
-    len = (s->cdda_wp + CDDA_RING - s->cdda_rp) % CDDA_RING;
+    len += 2352u;
     /* Do not start draining until several sectors are in hand: starting on
      * the first one guarantees an underrun on the very next sample, which
      * clears cdda_ready again and produces a stutter instead of music. */
     if (len >= 2352u * 4u) s->cdda_ready = 1;
-    return (len * 3u) / CDDA_RING;
+    return (len >= (CDDA_RING * 2u) / 3u) ? 2u : ((len >= CDDA_RING / 3u) ? 1u : 0u);
 }
 
 static uint32_t mix_slot_peak[32];
@@ -641,9 +717,15 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
     int32_t dsp_slot_out[32] = {0};
     int32_t dsp_prev_out[32];
     int16_t next_ext_l = 0, next_ext_r = 0;
-    static int mixdbg = -1;
     static int32_t mix_pre_peak;
     static uint32_t mix_clip, mix_n;
+#ifdef __3DS__
+    int nodsp = (g_saturn_3ds_snd_mode != 3);
+    int mixdbg = 0, dspprobe = 0;
+    scsp_timers_tick(s);
+    if (g_saturn_3ds_snd_mode == 1) scsp_timers_tick(s); /* 2x timer tick for 22kHz half-rate */
+#else
+    static int mixdbg = -1;
     static int nodsp = -1;
     static int dspprobe = -1;
     if (mixdbg < 0) mixdbg = getenv("SATURN_MIXDBG") != NULL;
@@ -654,18 +736,30 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
         nodsp = getenv("SATURN_NODSP") != NULL;
     }
     scsp_timers_tick(s);
+#endif
 
     /* CD audio first, so a track keeps playing even when no PCM slot is
      * keyed on -- which is the normal state during a CDDA music track or an
      * FMV whose audio comes off an audio track. */
     if (s->cdda_ready) {
         if (s->cdda_rp != s->cdda_wp) {
-            next_ext_l = (int16_t)(s->cdda[s->cdda_rp] |
-                         (s->cdda[(s->cdda_rp + 1u) % CDDA_RING] << 8));
-            next_ext_r = (int16_t)(s->cdda[(s->cdda_rp + 2u) % CDDA_RING] |
-                         (s->cdda[(s->cdda_rp + 3u) % CDDA_RING] << 8));
-            s->cdda_rp = (s->cdda_rp + 4u) % CDDA_RING;
+            uint32_t rp = s->cdda_rp;
+            next_ext_l = (int16_t)(s->cdda[rp] | (s->cdda[rp + 1u] << 8));
+            next_ext_r = (int16_t)(s->cdda[rp + 2u] | (s->cdda[rp + 3u] << 8));
+            rp += 4u;
+            if (rp >= CDDA_RING) rp = 0u;
+            s->cdda_rp = rp;
             s->cdda_drained++;
+#ifdef __3DS__
+            /* In 22.05 kHz half-rate mode each render spans 2 CDDA samples,
+             * so consume a second frame to keep CDDA music at 1.0x pitch. */
+            if (g_saturn_3ds_snd_mode == 1 && rp != s->cdda_wp) {
+                rp += 4u;
+                if (rp >= CDDA_RING) rp = 0u;
+                s->cdda_rp = rp;
+                s->cdda_drained++;
+            }
+#endif
         } else {
             s->cdda_ready = 0;        /* underrun: rebuffer before resuming */
             s->cdda_under++;
@@ -675,18 +769,8 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
     uint16_t mvol_reg = s->scsp_reg[0x400u >> 1];
     uint32_t mvol = mvol_reg & 0xFu;
 
-    for (i = 0; i < 32; i++) dsp_prev_out[i] = s->scsp_slot[i].output;
-
-    /* The DSP is stepped INSIDE the slot loop below, four steps per slot, so
-     * that a step can read the MIXS entry a slot wrote earlier in this same
-     * sample -- which is what Ymir does (SCSP::SlotProcess interleaves
-     * m_dsp.Step() between the slot pipeline stages).
-     *
-     * Running all 128 steps as a BLOCK up here, before any slot had written
-     * MIXS, meant the program read the wrong generation of its own inputs:
-     * the effect return came out at full scale and was heard as loud static
-     * rather than reverb. That is why the DSP was left opt-in. */
     if (!nodsp && s->dsp.prog_len != 0) {
+        for (i = 0; i < 32; i++) dsp_prev_out[i] = s->scsp_slot[i].output;
         /* stepping happens per slot; nothing to do here */
     } else {
         /* An empty program still completes one 128-step DSP cycle. Preserve
@@ -703,6 +787,138 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
         s->scsp_kyonex = 0;
         key_exec(s);
     }
+
+#ifdef __3DS__
+    if (nodsp) {
+        uint32_t act_mask = 0u, env_mask = 0u;
+        int need_fm = 0, need_noise = 0;
+        for (i = 0; i < 32; i++) {
+            if (s->scsp_slot[i].active) {
+                act_mask |= (1u << i);
+                if (s->scsp_reg[((uint32_t)i * 0x20u + 0x0Eu) >> 1] >> 12)
+                    need_fm = 1;
+                uint16_t lfo = s->scsp_reg[((uint32_t)i * 0x20u + 0x12u) >> 1];
+                if (lfo & 0x00E7u) {
+                    if (((lfo >> 8) & 3u) == 3u || ((lfo >> 3) & 3u) == 3u)
+                        need_noise = 1;
+                }
+            } else if (s->scsp_slot[i].phase != SCSP_ENV_RELEASE) {
+                env_mask |= (1u << i);
+            }
+        }
+        uint32_t work_mask = act_mask | env_mask;
+        if (!work_mask) {
+            s->scsp_stack_index = (s->scsp_stack_index + 32u) & 63u;
+            goto mix_cdda;
+        }
+        if (!need_fm) {
+            /* Fast no-FM path: iterate ONLY active/envelope slots via ctz,
+             * skip 32x scsp_stack writes and skip noise[35] unless needed. */
+            uint32_t noise[35];
+            if (need_noise) {
+                uint32_t ns = s->scsp_noise;
+                for (unsigned n = 0; n < 35; n++) { ns = scsp_noise_next(ns); noise[n] = ns; }
+                s->scsp_noise = noise[31];
+            }
+            int half_rate = (g_saturn_3ds_snd_mode == 1);
+            while (work_mask) {
+                i = __builtin_ctz(work_mask);
+                work_mask &= work_mask - 1u;
+                scsp_slot *sl = &s->scsp_slot[i];
+                if (!sl->active) {
+                    sl->output = 0;
+                    if (half_rate) env_tick_half_rate(s, i, sl);
+                    else           env_tick(s, i, sl);
+                    continue;
+                }
+                uint32_t rbase = (uint32_t)i * 0x10u; /* word index = (i*0x20)>>1 */
+                uint16_t c     = s->scsp_reg[rbase];
+                int lpctl      = (c >> 5) & 3;
+                int pcm8       = (c & 0x0010u) != 0;
+                uint32_t lsa   = s->scsp_reg[rbase + 2u];
+                uint32_t lea   = s->scsp_reg[rbase + 3u];
+                uint16_t lev   = s->scsp_reg[rbase + 6u];
+                uint16_t lforeg = s->scsp_reg[rbase + 9u];
+                int plfo = 0;
+                unsigned alfo = 0u;
+                if (lforeg & 0x00E7u) {
+                    unsigned fns = (s->scsp_reg[rbase + 8u] & 0x7FFu) ^ 0x400u;
+                    uint32_t nv0 = need_noise ? noise[i] : 0u;
+                    uint32_t nv3 = need_noise ? noise[i + 3] : 0u;
+                    plfo = scsp_pitch_lfo(lforeg, sl->lfo_phase, nv0, fns);
+                    alfo = scsp_amp_lfo(lforeg, sl->lfo_phase, nv3);
+                    uint32_t inc_lfo = half_rate ? 2u : 1u;
+                    uint32_t iv = scsp_lfo_interval[(lforeg >> 10) & 31u];
+                    sl->lfo_cycles += inc_lfo;
+                    if (sl->lfo_cycles >= iv) { sl->lfo_cycles -= iv; sl->lfo_phase++; }
+                    if (lforeg & 0x8000u) sl->lfo_phase = 0;
+                }
+                uint32_t idx = sl->reverse ? (uint16_t)~sl->pos : sl->pos;
+                uint32_t addr = (pcm8 ? sl->sa : (sl->sa & ~1u)) + (pcm8 ? idx : idx * 2u);
+                addr &= (SOUND_RAM_SZ - 1u);
+                int32_t sample;
+                if (pcm8) sample = (int32_t)(int8_t)s->sound_ram[addr] << 8;
+                else      sample = (int32_t)(int16_t)((s->sound_ram[addr] << 8) |
+                                                       s->sound_ram[(addr + 1u) & (SOUND_RAM_SZ - 1u)]);
+                if (c & 0x0600u) {
+                    sample = (int16_t)((uint16_t)sample ^ ((c & 0x0200u) ? 0x7FFFu : 0u)
+                                                        ^ ((c & 0x0400u) ? 0x8000u : 0u));
+                }
+                if (!(lev & 0x100u)) {
+                    uint16_t e1 = s->scsp_reg[rbase + 4u];
+                    uint16_t e2 = s->scsp_reg[rbase + 5u];
+                    uint32_t env = ((e2 & 0x8000u) || ((e1 & 0x20u) && sl->phase == SCSP_ENV_ATTACK)) ? 0u : sl->env;
+                    uint32_t final_lvl = env + ((lev & 0xFFu) << 2) + alfo;
+                    if (final_lvl > 0x3FFu) final_lvl = 0x3FFu;
+                    sample = (sample * (int32_t)((final_lvl & 0x3Fu) ^ 0x7Fu))
+                             >> ((final_lvl >> 6) + 7u);
+                }
+                sl->output = sample;
+                uint16_t r16 = s->scsp_reg[rbase + 11u];
+                uint32_t disdl = (r16 >> 13) & 7u;
+                if (disdl) add_output(&l, &r, sample, disdl, (r16 >> 8) & 0x1Fu);
+
+                uint32_t step = slot_step(s, i, plfo);
+                if (half_rate) step <<= 1;
+                sl->frac += step;
+                while (sl->frac >= 1024u) {
+                    sl->frac -= 1024u;
+                    sl->pos++;
+                    if (!sl->crossed) {
+                        if ((uint16_t)(sl->pos + 1u) > lsa) {
+                            sl->crossed = 1;
+                            if (lpctl == 2) {
+                                sl->pos = (uint16_t)(sl->pos - (lsa + lea));
+                                sl->reverse = 1;
+                            }
+                        }
+                    } else {
+                        uint16_t nxt = (uint16_t)((sl->reverse ? (uint16_t)~sl->pos : sl->pos) + 1u);
+                        uint16_t pt = (sl->reverse && (lpctl == 2 || lpctl == 3)) ? (uint16_t)lsa : (uint16_t)lea;
+                        int hit = nxt > pt;
+                        if ((sl->reverse != 0) != hit) {
+                            switch (lpctl) {
+                            case 0: sl->active = 0; sl->reverse = 0; sl->crossed = 0; break;
+                            case 1: sl->pos = (uint16_t)(sl->pos + (sl->reverse ? (uint16_t)(lea - lsa) : (uint16_t)(lsa - lea))); break;
+                            case 2: sl->pos = (uint16_t)(sl->pos + (uint16_t)(lsa - lea)); break;
+                            default:
+                                sl->reverse ^= 1;
+                                sl->pos = sl->reverse ? (uint16_t)(sl->pos - (uint16_t)(lea * 2u))
+                                                      : (uint16_t)(sl->pos + (uint16_t)(lsa * 2u));
+                                break;
+                            }
+                        }
+                        if (!sl->active) break;
+                    }
+                }
+                if (half_rate) env_tick_half_rate(s, i, sl);
+                else           env_tick(s, i, sl);
+            }
+            s->scsp_stack_index = (s->scsp_stack_index + 32u) & 63u;
+            goto mix_cdda;
+        }
+    }
+#endif
 
     /* Commit the delayed stage-7 outputs before each stage-2 FM read.
      * The 64-entry stack advances by 32 entries per output sample, not by
@@ -723,6 +939,16 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
         int lpctl, pcm8;
         int32_t sample;
 
+#ifdef __3DS__
+        if (nodsp && !sl->active) {
+            sl->output = 0;
+            if (sl->phase != SCSP_ENV_RELEASE) {
+                if (g_saturn_3ds_snd_mode == 1) env_tick_half_rate(s, i, sl);
+                else                           env_tick(s, i, sl);
+            }
+            continue;
+        }
+#endif
         uint16_t lforeg=s->scsp_reg[((unsigned)i*0x20u+0x12u)>>1];
         unsigned fns=(s->scsp_reg[((unsigned)i*0x20u+0x10u)>>1]&0x7ffu)^0x400u;
         int plfo=scsp_pitch_lfo(lforeg,sl->lfo_phase,noise[i],fns);
@@ -733,7 +959,12 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
         unsigned alfo=scsp_amp_lfo(lforeg,sl->lfo_phase,noise[i+3]);
         if (!sl->active) {
             sl->output = 0;
-            env_tick(s, i, sl); /* EG runs even after wave playback stops. */
+#ifdef __3DS__
+            if (g_saturn_3ds_snd_mode == 1) env_tick_half_rate(s, i, sl);
+            else                           env_tick(s, i, sl);
+#else
+            env_tick(s, i, sl);
+#endif /* EG runs even after wave playback stops. */
             continue;
         }
 
@@ -819,7 +1050,13 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
          * LEA == 0 never ended at all and ran on into whatever sample came
          * next in sound RAM.
          *   0 off (stop at LEA)   1 forward   2 reverse   3 alternating */
-        sl->frac += slot_step(s, i, plfo);
+        {
+            uint32_t step = slot_step(s, i, plfo);
+#ifdef __3DS__
+            if (g_saturn_3ds_snd_mode == 1) step <<= 1;
+#endif
+            sl->frac += step;
+        }
         while (sl->frac >= 1024u) {
             sl->frac -= 1024u;
             sl->pos++;
@@ -866,7 +1103,12 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
                 if (!sl->active) break;
             }
         }
+#ifdef __3DS__
+        if (g_saturn_3ds_snd_mode == 1) env_tick_half_rate(s, i, sl);
+        else                           env_tick(s, i, sl);
+#else
         env_tick(s, i, sl);
+#endif
     }
 
     s->scsp_stack_index=(stack_base+32u)&63u;
@@ -928,6 +1170,9 @@ void scsp_render(saturn *s, int16_t *left, int16_t *right)
      * fields in slots 0-17, independently of PCM slot activity. CDDA is EXTS,
      * not an unattenuated signal added directly to the final accumulator. */
     /* EFREG is mixed per slot inside the loop above. */
+#ifdef __3DS__
+mix_cdda:
+#endif
     for (i = 16; i < 18; i++) {
         uint16_t mix = s->scsp_reg[((uint32_t)i * 0x20u + 0x16u) >> 1];
         add_output(&l, &r, (int32_t)s->dsp.exts[i & 1],
@@ -1032,4 +1277,569 @@ void scsp_reset(saturn *s)
     /* Master volume comes up at full: a driver that never writes MVOL still
      * gets heard, which is what the BIOS relies on. */
     s->scsp_reg[0x400u >> 1] = 0x000Fu;
+    m68k_notify_ext(&s->sound_cpu);
 }
+
+#if defined(__3DS__) || defined(SATURN_TEST_3DS_SCSP)
+/* Slot-outer batched 22.05 kHz SCSP synthesizer for New 3DS ARM11:
+ * decodes each active voice's 7 registers, pitch step, pan shifts, and EG
+ * rate ONCE per batch (instead of per sample), keeps slot phase/EG state in
+ * ARM11 registers across the batch, and writes midpoint-interpolated 44.1 kHz
+ * stereo pairs into the audio ring. */
+static inline void scsp_push_pair_44k(saturn *s, int16_t l, int16_t r,
+                                      int16_t *prev_l, int16_t *prev_r)
+{
+    int16_t ml = (int16_t)(((int32_t)(*prev_l) + (int32_t)l) >> 1);
+    int16_t mr = (int16_t)(((int32_t)(*prev_r) + (int32_t)r) >> 1);
+    *prev_l = l;
+    *prev_r = r;
+    uint32_t next = (s->snd_wp + 1u) % SATURN_AUDIO_RING_FRAMES;
+    if (next != s->snd_rp) {
+        s->snd_buf[s->snd_wp * 2u + 0u] = ml;
+        s->snd_buf[s->snd_wp * 2u + 1u] = mr;
+        s->snd_wp = next;
+    }
+    next = (s->snd_wp + 1u) % SATURN_AUDIO_RING_FRAMES;
+    if (next != s->snd_rp) {
+        s->snd_buf[s->snd_wp * 2u + 0u] = l;
+        s->snd_buf[s->snd_wp * 2u + 1u] = r;
+        s->snd_wp = next;
+    }
+}
+
+void scsp_advance_muted(saturn *s, int n_samples)
+{
+    if (n_samples <= 0) return;
+    if (s->scsp_kyonex) {
+        s->scsp_kyonex = 0;
+        key_exec(s);
+    }
+    scsp_timers_advance_n(s, n_samples);
+    if (s->cdda_ready) {
+        uint32_t rp = s->cdda_rp, wp = s->cdda_wp;
+        for (int t = 0; t < n_samples; t++) {
+            if (rp != wp) {
+                rp += 4u;
+                if (rp >= CDDA_RING) rp = 0u;
+                s->cdda_drained++;
+            } else {
+                s->cdda_ready = 0;
+                s->cdda_under++;
+                break;
+            }
+        }
+        s->cdda_rp = rp;
+    }
+    for (int i = 0; i < 32; i++) {
+        scsp_slot *sl = &s->scsp_slot[i];
+        if (sl->active || sl->phase != SCSP_ENV_RELEASE) {
+            sl->active = 0;
+            sl->reverse = 0;
+            sl->crossed = 0;
+            sl->phase = SCSP_ENV_RELEASE;
+            sl->env = 0x3FFu;
+            sl->env_prev = 0x3FFu;
+            sl->output = 0;
+        }
+    }
+    if (n_samples & 1) s->dsp.mixs_gen ^= 0x10u;
+    s->dsp.mixs_null = 0xFFFFu;
+    s->dsp.mdec_ct -= (uint32_t)n_samples;
+    s->scsp_stack_index = (s->scsp_stack_index + (uint32_t)n_samples * 32u) & 63u;
+    s->snd_rp = s->snd_wp = 0;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+__attribute__((optimize("O2")))
+#endif
+void scsp_render_batch_22k(saturn *s, int n_pairs)
+{
+    static int16_t prev_l = 0, prev_r = 0;
+    while (n_pairs > 0) {
+        int chunk = n_pairs > 32 ? 32 : n_pairs;
+        n_pairs -= chunk;
+
+        /* Consume any latched KYONEX before scanning active slots. */
+        if (s->scsp_kyonex) {
+            s->scsp_kyonex = 0;
+            key_exec(s);
+        }
+
+        /* Quick scan: active slots, non-release envelopes, FM usage. */
+        uint32_t act_mask = 0u, env_mask = 0u;
+        int need_fm = 0;
+        for (int i = 0; i < 32; i++) {
+            if (s->scsp_slot[i].active) {
+                act_mask |= (1u << i);
+                if (s->scsp_reg[((uint32_t)i * 0x20u + 0x0Eu) >> 1] >> 12)
+                    need_fm = 1;
+            } else if (s->scsp_slot[i].phase != SCSP_ENV_RELEASE) {
+                env_mask |= (1u << i);
+            }
+        }
+        if (need_fm) {
+            for (int k = 0; k < chunk; k++) {
+                int16_t l, r;
+                scsp_render(s, &l, &r);
+                scsp_push_pair_44k(s, l, r, &prev_l, &prev_r);
+            }
+            continue;
+        }
+
+        uint64_t base_ctr = s->scsp_sample_ctr;
+        uint32_t base_c32 = (uint32_t)base_ctr;
+        /* Advance timers for all 2*chunk 44.1 kHz ticks in O(1). */
+        scsp_timers_advance_n(s, chunk * 2);
+
+        /* Advance DSP idle counters for chunk steps. */
+        if (chunk & 1) s->dsp.mixs_gen ^= 0x10u;
+        s->dsp.mixs_null = 0xFFFFu;
+        s->dsp.mdec_ct -= (uint32_t)chunk;
+        s->scsp_stack_index = (s->scsp_stack_index + (uint32_t)chunk * 32u) & 63u;
+
+        uint32_t work_mask = act_mask | env_mask;
+        if (!work_mask && !s->cdda_ready && (s->dsp.exts[0] | s->dsp.exts[1]) == 0) {
+            /* Fast silent batch: zero synthesis work! */
+            for (int k = 0; k < chunk; k++)
+                scsp_push_pair_44k(s, 0, 0, &prev_l, &prev_r);
+            continue;
+        }
+        if (!work_mask) {
+            /* CD-DA-only batch (e.g. FMV/intro audio): output full 44.1 kHz stereo! */
+            uint16_t mvol_reg = s->scsp_reg[0x400u >> 1];
+            uint32_t mvol = mvol_reg & 0xFu;
+            int32_t mv = (int32_t)(mvol ^ 0xFu);
+            uint16_t emix16 = s->scsp_reg[(16u * 0x20u + 0x16u) >> 1];
+            uint16_t emix17 = s->scsp_reg[(17u * 0x20u + 0x16u) >> 1];
+            unsigned esdl16 = (emix16 >> 5) & 7u, epan16 = emix16 & 0x1Fu;
+            unsigned esdl17 = (emix17 >> 5) & 7u, epan17 = emix17 & 0x1Fu;
+            for (int k = 0; k < chunk * 2; k++) {
+                int16_t next_ext_l = 0, next_ext_r = 0;
+                if (s->cdda_ready) {
+                    uint32_t rp = s->cdda_rp;
+                    if (rp != s->cdda_wp) {
+                        next_ext_l = (int16_t)(s->cdda[rp] | (s->cdda[rp + 1u] << 8));
+                        next_ext_r = (int16_t)(s->cdda[rp + 2u] | (s->cdda[rp + 3u] << 8));
+                        rp += 4u;
+                        if (rp >= CDDA_RING) rp = 0u;
+                        s->cdda_rp = rp;
+                        s->cdda_drained++;
+                    } else {
+                        s->cdda_ready = 0;
+                        s->cdda_under++;
+                    }
+                }
+                int32_t l = 0, r = 0;
+                if (esdl16) add_output(&l, &r, (int32_t)s->dsp.exts[0], esdl16, epan16);
+                if (esdl17) add_output(&l, &r, (int32_t)s->dsp.exts[1], esdl17, epan17);
+                s->dsp.exts[0] = next_ext_l;
+                s->dsp.exts[1] = next_ext_r;
+                if (mvol == 0u) { l = r = 0; }
+                else {
+                    l <<= 8; l >>= (mv >> 1); if (mv & 1) l -= l >> 2; l >>= 8;
+                    r <<= 8; r >>= (mv >> 1); if (mv & 1) r -= r >> 2; r >>= 8;
+                }
+                if (l >  32767) l =  32767; else if (l < -32768) l = -32768;
+                if (r >  32767) r =  32767; else if (r < -32768) r = -32768;
+                if (mvol_reg & 0x0100u) {
+                    l = (int16_t)(uint16_t)((uint32_t)l << 2u);
+                    r = (int16_t)(uint16_t)((uint32_t)r << 2u);
+                }
+                prev_l = (int16_t)l; prev_r = (int16_t)r;
+                uint32_t next = (s->snd_wp + 1u) % SATURN_AUDIO_RING_FRAMES;
+                if (next != s->snd_rp) {
+                    s->snd_buf[s->snd_wp * 2u + 0u] = (int16_t)l;
+                    s->snd_buf[s->snd_wp * 2u + 1u] = (int16_t)r;
+                    s->snd_wp = next;
+                }
+            }
+            continue;
+        }
+
+        int32_t mix_l[32], mix_r[32];
+        memset(mix_l, 0, (size_t)chunk * sizeof(int32_t));
+        memset(mix_r, 0, (size_t)chunk * sizeof(int32_t));
+
+        const uint8_t * __restrict sram = s->sound_ram;
+
+        /* Slot-outer loop: decode each active voice ONCE for the whole batch! */
+        while (work_mask) {
+            int i = __builtin_ctz(work_mask);
+            work_mask &= work_mask - 1u;
+            scsp_slot * __restrict sl = &s->scsp_slot[i];
+            uint32_t rbase = (uint32_t)i * 0x10u;
+            uint16_t e1 = s->scsp_reg[rbase + 4u];
+            uint16_t e2 = s->scsp_reg[rbase + 5u];
+            uint16_t p10 = s->scsp_reg[rbase + 8u];
+            unsigned ar  = e1 & 0x1Fu;
+            unsigned d1r = (e1 >> 6) & 0x1Fu;
+            unsigned d2r = (e1 >> 11) & 0x1Fu;
+            unsigned rr  = e2 & 0x1Fu;
+            unsigned dl  = (e2 >> 5) & 0x1Fu;
+            int oct      = (int)((p10 >> 11) & 0xFu);
+            unsigned krs = (e2 >> 10) & 0xFu;
+            int egbypass = (e2 >> 15) & 1;
+
+            if (!sl->active) {
+                sl->output = 0;
+                uint64_t saved_ctr = s->scsp_sample_ctr;
+                for (int k = 0; k < chunk && sl->phase != SCSP_ENV_RELEASE; k++) {
+                    s->scsp_sample_ctr = base_ctr + (uint64_t)(k * 2 + 1);
+                    env_tick(s, i, sl);
+                    if (sl->phase != SCSP_ENV_RELEASE) {
+                        s->scsp_sample_ctr = base_ctr + (uint64_t)(k * 2 + 2);
+                        env_tick(s, i, sl);
+                    }
+                }
+                s->scsp_sample_ctr = saved_ctr;
+                continue;
+            }
+
+            uint16_t c      = s->scsp_reg[rbase];
+            int lpctl       = (c >> 5) & 3;
+            int pcm8        = (c & 0x0010u) != 0;
+            uint32_t lsa    = s->scsp_reg[rbase + 2u];
+            uint32_t lea    = s->scsp_reg[rbase + 3u];
+            uint16_t lev    = s->scsp_reg[rbase + 6u];
+            uint16_t lforeg = s->scsp_reg[rbase + 9u];
+            uint16_t r16    = s->scsp_reg[rbase + 11u];
+            uint32_t disdl  = (r16 >> 13) & 7u;
+            uint32_t dipan  = (r16 >> 8) & 0x1Fu;
+            int sdl_sh      = (int)(disdl ^ 7u);
+            unsigned pan_amt = dipan & 0xFu;
+            int pan_mute    = (pan_amt == 0xFu);
+            int pan_sh      = (int)(pan_amt >> 1);
+            int pan_odd     = (int)(pan_amt & 1u);
+            int pan_lfull   = (dipan & 0x10u) != 0;
+            int sdir        = (lev & 0x100u) != 0;
+            int eghold      = (e1 & 0x20u) != 0;
+            int lpslnk      = (e2 & 0x4000u) != 0;
+            uint32_t tl_lvl = (lev & 0xFFu) << 2;
+            uint16_t xorm   = (uint16_t)(((c & 0x0200u) ? 0x7FFFu : 0u) ^ ((c & 0x0400u) ? 0x8000u : 0u));
+            int lfo_on      = (lforeg & 0x00E7u) != 0;
+            uint32_t fns    = (p10 & 0x7FFu) ^ 0x400u;
+            uint32_t step0  = slot_step(s, i, 0) << 1;
+            uint32_t sa_base = pcm8 ? sl->sa : (sl->sa & ~1u);
+
+            /* Keep hot slot state in ARM11 scalar registers across the batch. */
+            uint32_t pos     = sl->pos;
+            uint32_t frac    = sl->frac;
+            uint32_t env     = sl->env;
+            uint32_t env_prv = sl->env_prev;
+            int      phase   = sl->phase;
+            int      crossed = sl->crossed;
+            int      reverse = sl->reverse;
+            int      active  = sl->active;
+            int32_t  last_out = sl->output;
+
+            /* Pre-decode EG rate for initial phase ONCE before the batch loop. */
+            int cached_phase = phase;
+            unsigned cur_rate = (cached_phase == SCSP_ENV_ATTACK) ? ar :
+                                (cached_phase == SCSP_ENV_DECAY1) ? d1r :
+                                (cached_phase == SCSP_ENV_DECAY2) ? d2r : rr;
+            unsigned cur_eff  = eg_eff_rate(cur_rate, oct, krs);
+            unsigned cur_sh   = eg_shift_tab[cur_eff];
+            uint32_t cur_mask = (1u << cur_sh) - 1u;
+
+            if (phase != SCSP_ENV_ATTACK && !lfo_on && !xorm && !sdir && !reverse &&
+                lpctl <= 1 && lea < 0xFF00u && (lpctl == 0 || lea > lsa) && pos < lea) {
+                /* Tight fast path for forward-looping BGM (pre-loop & looping) AND
+                 * one-shot SFX (~99% of voices!): zero LFO/reverse/xor/sdir branches! */
+                uint32_t loop_len = lea - lsa;
+                for (int k = 0; k < chunk; k++) {
+                    int32_t sample;
+                    if (pcm8) {
+                        sample = (int32_t)(int8_t)sram[(sa_base + pos) & (SOUND_RAM_SZ - 1u)] << 8;
+                    } else {
+                        uint16_t raw;
+                        memcpy(&raw, sram + ((sa_base + (pos << 1)) & (SOUND_RAM_SZ - 2u)), 2u);
+                        sample = (int32_t)(int16_t)__builtin_bswap16(raw);
+                    }
+                    uint32_t final_lvl = (egbypass ? 0u : env) + tl_lvl;
+                    if (final_lvl > 0x3FFu) final_lvl = 0x3FFu;
+                    sample = (sample * (int32_t)((final_lvl & 0x3Fu) ^ 0x7Fu))
+                             >> ((final_lvl >> 6) + 7u);
+                    last_out = sample;
+                    if (disdl) {
+                        int32_t sv = (sample << 14) >> sdl_sh;
+                        int32_t pv = pan_mute ? 0 : (sv >> pan_sh);
+                        if (pan_odd && !pan_mute) pv -= pv >> 2;
+                        if (pan_lfull) { mix_l[k] += sv >> 14; mix_r[k] += pv >> 14; }
+                        else           { mix_l[k] += pv >> 14; mix_r[k] += sv >> 14; }
+                    }
+
+                    frac += step0;
+                    uint32_t adv = frac >> 10;
+                    frac &= 1023u;
+                    if (__builtin_expect(crossed ? (pos + adv < lea) : (pos + adv < lsa), 1)) {
+                        pos += adv;
+                    } else {
+                        while (adv--) {
+                            pos = (uint16_t)(pos + 1u);
+                            if (!crossed) {
+                                if ((uint16_t)(pos + 1u) > lsa) crossed = 1;
+                            } else if ((uint16_t)(pos + 1u) > (uint16_t)lea) {
+                                if (lpctl == 0) { active = 0; crossed = 0; break; }
+                                pos = (uint16_t)(pos - loop_len);
+                            }
+                        }
+                    }
+
+                    uint32_t c2 = base_c32 + (uint32_t)(k * 2 + 2);
+                    if (__builtin_expect(!active || ((c2 & cur_mask) <= 1u) ||
+                                         (phase == SCSP_ENV_DECAY1 && (env >> 5) == dl) ||
+                                         (!egbypass && env >= 0x3C0u), 0)) {
+                        for (int sub = 1; sub <= 2; sub++) {
+                            if (__builtin_expect(phase != cached_phase, 0)) {
+                                cached_phase = phase;
+                                cur_rate = (cached_phase == SCSP_ENV_DECAY1) ? d1r :
+                                           (cached_phase == SCSP_ENV_DECAY2) ? d2r : rr;
+                                cur_eff  = eg_eff_rate(cur_rate, oct, krs);
+                                cur_sh   = eg_shift_tab[cur_eff];
+                                cur_mask = (1u << cur_sh) - 1u;
+                            }
+                            uint32_t ctr32 = base_c32 + (uint32_t)(k * 2 + sub);
+                            uint32_t curr = env;
+                            unsigned inc = ((ctr32 & cur_mask) == 0u)
+                                         ? eg_inc_tab[cur_eff][(ctr32 >> cur_sh) & 7u] : 0u;
+                            if (cached_phase == SCSP_ENV_DECAY1 && (curr >> 5) == dl)
+                                phase = SCSP_ENV_DECAY2;
+                            if (inc > 0u && cur_rate > 0u) {
+                                uint32_t nv = curr + inc;
+                                env = nv > 0x3FFu ? 0x3FFu : nv;
+                            }
+                            env_prv = curr;
+                            if (!egbypass && curr >= 0x3C0u) {
+                                active = 0; reverse = 0; crossed = 0;
+                            }
+                            if (!active && phase == SCSP_ENV_RELEASE) break;
+                        }
+                        if (!active) {
+                            for (int k2 = k + 1; k2 < chunk && phase != SCSP_ENV_RELEASE; k2++) {
+                                for (int sub = 1; sub <= 2 && phase != SCSP_ENV_RELEASE; sub++) {
+                                    if (phase != cached_phase) {
+                                        cached_phase = phase;
+                                        cur_rate = (cached_phase == SCSP_ENV_DECAY1) ? d1r :
+                                                   (cached_phase == SCSP_ENV_DECAY2) ? d2r : rr;
+                                        cur_eff  = eg_eff_rate(cur_rate, oct, krs);
+                                        cur_sh   = eg_shift_tab[cur_eff];
+                                        cur_mask = (1u << cur_sh) - 1u;
+                                    }
+                                    uint32_t ctr32 = base_c32 + (uint32_t)(k2 * 2 + sub);
+                                    uint32_t curr = env;
+                                    unsigned inc = ((ctr32 & cur_mask) == 0u)
+                                                 ? eg_inc_tab[cur_eff][(ctr32 >> cur_sh) & 7u] : 0u;
+                                    if (cached_phase == SCSP_ENV_DECAY1 && (curr >> 5) == dl)
+                                        phase = SCSP_ENV_DECAY2;
+                                    if (inc > 0u && cur_rate > 0u) {
+                                        uint32_t nv = curr + inc;
+                                        env = nv > 0x3FFu ? 0x3FFu : nv;
+                                    }
+                                    env_prv = curr;
+                                }
+                            }
+                            if (k + 1 < chunk) last_out = 0;
+                            break;
+                        }
+                    } else {
+                        env_prv = env;
+                    }
+                }
+            } else {
+            for (int k = 0; k < chunk; k++) {
+                if (__builtin_expect(active, 1)) {
+                    int plfo = 0;
+                    unsigned alfo = 0u;
+                    if (__builtin_expect(lfo_on, 0)) {
+                        uint32_t ns = scsp_noise_next(s->scsp_noise);
+                        s->scsp_noise = ns;
+                        plfo = scsp_pitch_lfo(lforeg, sl->lfo_phase, ns, fns);
+                        alfo = scsp_amp_lfo(lforeg, sl->lfo_phase, ns);
+                        uint32_t iv = scsp_lfo_interval[(lforeg >> 10) & 31u];
+                        sl->lfo_cycles += 2u;
+                        if (sl->lfo_cycles >= iv) { sl->lfo_cycles -= iv; sl->lfo_phase++; }
+                        if (lforeg & 0x8000u) sl->lfo_phase = 0;
+                    }
+
+                    uint32_t idx = reverse ? (uint16_t)~pos : pos;
+                    int32_t sample;
+                    if (pcm8) {
+                        uint32_t addr = (sa_base + idx) & (SOUND_RAM_SZ - 1u);
+                        sample = (int32_t)(int8_t)sram[addr] << 8;
+                    } else {
+                        uint32_t addr = (sa_base + (idx << 1)) & (SOUND_RAM_SZ - 2u);
+                        uint16_t raw;
+                        memcpy(&raw, sram + addr, 2u);
+                        sample = (int32_t)(int16_t)__builtin_bswap16(raw);
+                    }
+                    if (__builtin_expect(xorm != 0u, 0))
+                        sample = (int16_t)((uint16_t)sample ^ xorm);
+
+                    if (__builtin_expect(!sdir, 1)) {
+                        uint32_t e_att = (egbypass || (eghold && phase == SCSP_ENV_ATTACK)) ? 0u : env;
+                        uint32_t final_lvl = e_att + tl_lvl + alfo;
+                        if (final_lvl > 0x3FFu) final_lvl = 0x3FFu;
+                        sample = (sample * (int32_t)((final_lvl & 0x3Fu) ^ 0x7Fu))
+                                 >> ((final_lvl >> 6) + 7u);
+                    }
+                    last_out = sample;
+                    if (disdl) {
+                        int32_t sv = (sample << 14) >> sdl_sh;
+                        int32_t pv = pan_mute ? 0 : (sv >> pan_sh);
+                        if (pan_odd && !pan_mute) pv -= pv >> 2;
+                        if (pan_lfull) { mix_l[k] += sv >> 14; mix_r[k] += pv >> 14; }
+                        else           { mix_l[k] += pv >> 14; mix_r[k] += sv >> 14; }
+                    }
+
+                    uint32_t step = __builtin_expect(lfo_on, 0) ? (slot_step(s, i, plfo) << 1) : step0;
+                    frac += step;
+                    while (frac >= 1024u) {
+                        frac -= 1024u;
+                        pos = (uint16_t)(pos + 1u);
+                        if (!crossed) {
+                            if ((uint16_t)(pos + 1u) > lsa) {
+                                crossed = 1;
+                                if (lpctl == 2) {
+                                    pos = (uint16_t)(pos - (lsa + lea));
+                                    reverse = 1;
+                                }
+                            }
+                        } else {
+                            uint16_t nxt = (uint16_t)((reverse ? (uint16_t)~pos : pos) + 1u);
+                            uint16_t pt = (reverse && (lpctl == 2 || lpctl == 3)) ? (uint16_t)lsa : (uint16_t)lea;
+                            int hit = nxt > pt;
+                            if ((reverse != 0) != hit) {
+                                switch (lpctl) {
+                                case 0: active = 0; reverse = 0; crossed = 0; break;
+                                case 1: pos = (uint16_t)(pos + (reverse ? (uint16_t)(lea - lsa) : (uint16_t)(lsa - lea))); break;
+                                case 2: pos = (uint16_t)(pos + (uint16_t)(lsa - lea)); break;
+                                default:
+                                    reverse ^= 1;
+                                    pos = reverse ? (uint16_t)(pos - (uint16_t)(lea * 2u))
+                                                  : (uint16_t)(pos + (uint16_t)(lsa * 2u));
+                                    break;
+                                }
+                            }
+                            if (!active) break;
+                        }
+                    }
+                } else {
+                    last_out = 0;
+                    if (phase == SCSP_ENV_RELEASE) break;
+                }
+
+                /* Fast 32-bit 2x envelope tick with 3-insn skip when mask misses both ticks. */
+                uint32_t c2 = base_c32 + (uint32_t)(k * 2 + 2);
+                if (phase != SCSP_ENV_ATTACK && (c2 & cur_mask) > 1u &&
+                    (phase != SCSP_ENV_DECAY1 || (env >> 5) != dl) &&
+                    (egbypass || env < 0x3C0u)) {
+                    env_prv = env;
+                    continue;
+                }
+                for (int sub = 1; sub <= 2; sub++) {
+                    if (__builtin_expect(phase != cached_phase, 0)) {
+                        cached_phase = phase;
+                        switch (cached_phase) {
+                        case SCSP_ENV_ATTACK:  cur_rate = ar;  break;
+                        case SCSP_ENV_DECAY1:  cur_rate = d1r; break;
+                        case SCSP_ENV_DECAY2:  cur_rate = d2r; break;
+                        default:               cur_rate = rr;  break;
+                        }
+                        cur_eff  = eg_eff_rate(cur_rate, oct, krs);
+                        cur_sh   = eg_shift_tab[cur_eff];
+                        cur_mask = (1u << cur_sh) - 1u;
+                    }
+                    uint32_t ctr32 = base_c32 + (uint32_t)(k * 2 + sub);
+                    uint32_t curr = env;
+                    unsigned inc = ((ctr32 & cur_mask) == 0u)
+                                 ? eg_inc_tab[cur_eff][(ctr32 >> cur_sh) & 7u] : 0u;
+                    if (cached_phase == SCSP_ENV_ATTACK) {
+                        if (inc > 0u && curr > 0u && cur_rate > 0u) {
+                            int32_t d = (int32_t)(~curr * inc) >> 4;
+                            int32_t nv = (int32_t)curr + d;
+                            env = (uint32_t)(nv < 0 ? 0 : (nv > 0x3FF ? 0x3FF : nv));
+                        }
+                        if (lpslnk ? crossed : (curr == 0u))
+                            phase = SCSP_ENV_DECAY1;
+                    } else {
+                        if (cached_phase == SCSP_ENV_DECAY1 && (curr >> 5) == dl)
+                            phase = SCSP_ENV_DECAY2;
+                        if (inc > 0u && cur_rate > 0u) {
+                            uint32_t nv = curr + inc;
+                            env = nv > 0x3FFu ? 0x3FFu : nv;
+                        }
+                    }
+                    env_prv = curr;
+                    if (!egbypass && curr >= 0x3C0u) {
+                        active = 0; reverse = 0; crossed = 0;
+                    }
+                    if (!active && phase == SCSP_ENV_RELEASE) break;
+                }
+            }
+            }
+            sl->pos      = pos;
+            sl->frac     = frac;
+            sl->env      = env;
+            sl->env_prev = env_prv;
+            sl->phase    = phase;
+            sl->crossed  = crossed;
+            sl->reverse  = reverse;
+            sl->active   = active;
+            sl->output   = last_out;
+        }
+
+        /* Mix CDDA (EXTS 16/17), apply MVOL, saturate, push midpoint-interpolated 44.1 kHz. */
+        uint16_t mvol_reg = s->scsp_reg[0x400u >> 1];
+        uint32_t mvol = mvol_reg & 0xFu;
+        int32_t mv = (int32_t)(mvol ^ 0xFu);
+        uint16_t emix16 = s->scsp_reg[(16u * 0x20u + 0x16u) >> 1];
+        uint16_t emix17 = s->scsp_reg[(17u * 0x20u + 0x16u) >> 1];
+        unsigned esdl16 = (emix16 >> 5) & 7u, epan16 = emix16 & 0x1Fu;
+        unsigned esdl17 = (emix17 >> 5) & 7u, epan17 = emix17 & 0x1Fu;
+
+        for (int k = 0; k < chunk; k++) {
+            int16_t next_ext_l = 0, next_ext_r = 0;
+            if (s->cdda_ready) {
+                uint32_t rp = s->cdda_rp;
+                if (rp != s->cdda_wp) {
+                    next_ext_l = (int16_t)(s->cdda[rp] | (s->cdda[rp + 1u] << 8));
+                    next_ext_r = (int16_t)(s->cdda[rp + 2u] | (s->cdda[rp + 3u] << 8));
+                    rp += 4u;
+                    if (rp >= CDDA_RING) rp = 0u;
+                    s->cdda_drained++;
+                    if (rp != s->cdda_wp) {
+                        rp += 4u;
+                        if (rp >= CDDA_RING) rp = 0u;
+                        s->cdda_drained++;
+                    }
+                    s->cdda_rp = rp;
+                } else {
+                    s->cdda_ready = 0;
+                    s->cdda_under++;
+                }
+            }
+            int32_t l = mix_l[k], r = mix_r[k];
+            if (esdl16) add_output(&l, &r, (int32_t)s->dsp.exts[0], esdl16, epan16);
+            if (esdl17) add_output(&l, &r, (int32_t)s->dsp.exts[1], esdl17, epan17);
+            s->dsp.exts[0] = next_ext_l;
+            s->dsp.exts[1] = next_ext_r;
+
+            if (mvol == 0u) {
+                l = r = 0;
+            } else {
+                l <<= 8; l >>= (mv >> 1); if (mv & 1) l -= l >> 2; l >>= 8;
+                r <<= 8; r >>= (mv >> 1); if (mv & 1) r -= r >> 2; r >>= 8;
+            }
+            if (l >  32767) l =  32767;
+            if (l < -32768) l = -32768;
+            if (r >  32767) r =  32767;
+            if (r < -32768) r = -32768;
+            if (mvol_reg & 0x0100u) {
+                l = (int16_t)(uint16_t)((uint32_t)l << 2u);
+                r = (int16_t)(uint16_t)((uint32_t)r << 2u);
+            }
+            scsp_push_pair_44k(s, (int16_t)l, (int16_t)r, &prev_l, &prev_r);
+        }
+    }
+}
+#endif

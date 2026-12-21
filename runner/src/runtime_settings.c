@@ -19,15 +19,21 @@ static const setting_key keys[]={
     KEY("Fullscreen",0,fullscreen),KEY("InternalScale",0,internal_scale),
     KEY("TextureFilter",0,texture_filter),KEY("Antialiasing",0,antialiasing),
     KEY("ModelSmoothing",0,model_smoothing),KEY("Interpolation",0,interpolation),
-    KEY("TargetHz",0,target_hz),KEY("Volume",1,volume),KEY("Muted",1,muted)
+    KEY("TargetHz",0,target_hz),KEY("Volume",1,volume),KEY("Muted",1,muted),
+    KEY("AspectMode",0,aspect_mode),KEY("PresentFilter",0,present_filter),
+    KEY("MeshTransparency",0,mesh_transparency),KEY("PixelUpscaler",0,pixel_upscaler),
+    KEY("CrtMode",0,crt_mode),KEY("ColorMode",0,color_mode),
+    KEY("ControllerLayout",2,controller_layout),
+    KEY("GpuPreference",0,gpu_preference),
+    KEY("SkipBios",3,skip_bios)
 };
 enum {KEY_COUNT=sizeof keys/sizeof *keys,INTERPOLATION_KEY=7,TARGET_KEY=8};
-static const char *sections[]={"Video","Audio"};
+static const char *sections[]={"Video","Audio","Input","System"};
 
 static int clamp(int n,int low,int high) {return n<low?low:n>high?high:n;}
 void saturn_settings_defaults(saturn_runtime_settings *s) {
     if(!s)return;
-    *s=(saturn_runtime_settings){960,720,0,1,0,0,0,0,120,100,0};
+    *s=(saturn_runtime_settings){960,720,0,1,0,0,0,0,120,100,0,0,0,0,0,0,0,0,0,1};
 }
 void saturn_settings_normalize(saturn_runtime_settings *s) {
     if(!s)return;
@@ -39,6 +45,15 @@ void saturn_settings_normalize(saturn_runtime_settings *s) {
     s->texture_filter=clamp(s->texture_filter,0,1);
     s->antialiasing=clamp(s->antialiasing,0,1);
     s->model_smoothing=clamp(s->model_smoothing,0,1);
+    s->aspect_mode=clamp(s->aspect_mode,0,2);
+    s->present_filter=clamp(s->present_filter,0,2);
+    s->mesh_transparency=clamp(s->mesh_transparency,0,1);
+    s->pixel_upscaler=clamp(s->pixel_upscaler,0,1);
+    s->crt_mode=clamp(s->crt_mode,0,2);
+    s->color_mode=clamp(s->color_mode,0,2);
+    s->controller_layout=clamp(s->controller_layout,0,2);
+    s->gpu_preference=clamp(s->gpu_preference,0,2);
+    s->skip_bios=!!s->skip_bios;
 }
 static int equal(const char *a,size_t n,const char *b) {
     if(strlen(b)!=n)return 0;
@@ -56,7 +71,7 @@ static int line_key(const char *p,const char *end,int *section,int *header,const
         if(q==end)return -1;
         while(q>p&&isspace((unsigned char)q[-1]))q--;
         while(p<q&&isspace((unsigned char)*p))p++;
-        *section=equal(p,(size_t)(q-p),"Video")?0:equal(p,(size_t)(q-p),"Audio")?1:-1;
+        *section=equal(p,(size_t)(q-p),"Video")?0:equal(p,(size_t)(q-p),"Audio")?1:equal(p,(size_t)(q-p),"Input")?2:equal(p,(size_t)(q-p),"System")?3:-1;
         *header=1;return -1;
     }
     const char *q=p;while(q<end&&*q!='=')q++;
@@ -164,7 +179,7 @@ int saturn_settings_save(const saturn_runtime_settings *settings,const char *pat
         p=end<text+length?end+1:end;
     }
     ok&=finish_section(f,&s,section,&seen);
-    for(unsigned i=0;i<2;i++)if(!(section_seen&(1u<<i))) {
+    for(unsigned i=0;i<4;i++)if(!(section_seen&(1u<<i))) {
         ok&=fprintf(f,"\n[%s]\n",sections[i])>=0;
         ok&=finish_section(f,&s,(int)i,&seen);
     }
@@ -177,6 +192,9 @@ int saturn_settings_save(const saturn_runtime_settings *settings,const char *pat
     if(!ok&&source)DeleteFileW(source);
     free(source);free(target);
 #else
+#ifdef __3DS__
+    if(ok)remove(path);
+#endif
     if(ok&&rename(temp,path))ok=0;
     if(!ok)remove(temp);
 #endif

@@ -1,3 +1,13 @@
+#ifdef _WIN32
+#define COBJMACROS
+#define WIN32_LEAN_AND_MEAN
+#define VK_USE_PLATFORM_WIN32_KHR
+#include <windows.h>
+#include <d3d11.h>
+#include <dxgi1_5.h>
+#include <SDL2/SDL_syswm.h>
+#endif
+
 #include "vulkan_renderer.h"
 #include "saturn.h"
 #include "geometry_interp.h"
@@ -6,10 +16,38 @@
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_vulkan.h>
 #include <vulkan/vulkan.h>
+#ifdef _WIN32
+#include <vulkan/vulkan_win32.h>
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+/* Local COM IIDs + dynamic entry points avoid adding -ld3d11/-ldxgi/-luuid
+ * link dependencies to build/test scripts while keeping D3D11 untouched on
+ * discrete GPUs or non-Windows hosts. */
+static const GUID kIID_IDXGIFactory5 = {
+    0x7632e1f5u, 0xee65u, 0x4dcau,
+    { 0x87u, 0xfdu, 0x84u, 0xcdu, 0x75u, 0xf8u, 0x83u, 0x8du }
+};
+static const GUID kIID_IDXGIResource1 = {
+    0x30961379u, 0x4609u, 0x4a41u,
+    { 0x99u, 0x8eu, 0x54u, 0xfeu, 0x56u, 0x7eu, 0xe0u, 0xc1u }
+};
+static const GUID kIID_ID3D11Texture2D = {
+    0x6f15aaf2u, 0xd208u, 0x4e89u,
+    { 0x9au, 0xb4u, 0x48u, 0x95u, 0x35u, 0xd3u, 0x4fu, 0x9cu }
+};
+typedef HRESULT (WINAPI *pfn_CreateDXGIFactory1)(REFIID riid, void **ppFactory);
+typedef HRESULT (WINAPI *pfn_D3D11CreateDevice)(
+    IDXGIAdapter *pAdapter, D3D_DRIVER_TYPE DriverType, HMODULE Software,
+    UINT Flags, const D3D_FEATURE_LEVEL *pFeatureLevels, UINT FeatureLevels,
+    UINT SDKVersion, ID3D11Device **ppDevice, D3D_FEATURE_LEVEL *pFeatureLevel,
+    ID3D11DeviceContext **ppImmediateContext);
+#define DXGI_SHARED_SLOTS 2u
+#endif
 
 #define VK_CHECK(call) do { VkResult _r = (call); if (_r != VK_SUCCESS) { \
     set_error(error, error_size, "%s failed (%d)", #call, (int)_r); goto fail; \
@@ -80,7 +118,29 @@ struct saturn_vk_renderer {
     VkDevice device;
     VkQueue queue;
     uint32_t queue_family;
+    VkPhysicalDeviceType device_type;
+    uint32_t device_vendor_id;
     char device_name[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
+#ifdef _WIN32
+    int use_dxgi;
+    uint8_t device_luid[8];
+    int device_luid_valid;
+    HWND dxgi_hwnd;
+    HMODULE dxgi_dll;
+    HMODULE d3d11_dll;
+    IDXGIFactory5 *dxgi_factory;
+    ID3D11Device *d3d_device;
+    ID3D11DeviceContext *d3d_ctx;
+    IDXGISwapChain1 *dxgi_swapchain;
+    int dxgi_allow_tearing;
+    ID3D11Texture2D *dxgi_tex[DXGI_SHARED_SLOTS];
+    HANDLE dxgi_handles[DXGI_SHARED_SLOTS];
+    VkDeviceMemory dxgi_vk_mem[DXGI_SHARED_SLOTS];
+    ID3D11Query *dxgi_query[DXGI_SHARED_SLOTS];
+    int dxgi_query_pending[DXGI_SHARED_SLOTS];
+    uint32_t dxgi_next_idx;
+    PFN_vkGetMemoryWin32HandlePropertiesKHR vk_get_win32_mem_props;
+#endif
 
     VkSwapchainKHR swapchain;
     VkFormat swap_format;
@@ -141,6 +201,12 @@ struct saturn_vk_renderer {
     VkPipelineLayout post_layout;
     VkPipeline post_pipeline;
     int quality_ready,resolved_ready;
+    VkImage present_output;
+    VkImageView present_view;
+    VkDeviceMemory present_memory;
+    VkDescriptorSet present_desc;
+    int present_width,present_height,present_output_ready;
+    VkImageView present_bound_src;
     VkImage presented_output;
     int presented_width,presented_height;
     game_overlay_vk *overlay;
@@ -150,6 +216,24 @@ struct saturn_vk_renderer {
 static int quality_active(const saturn_vk_renderer *r) {
     return r->quality.internal_scale>1||r->quality.texture_filter||
            r->quality.antialiasing||r->quality.model_smoothing;
+}
+static int display_post_active(const saturn_vk_renderer *r) {
+    return r->quality.present_filter==1||r->quality.pixel_upscaler>0||
+           r->quality.crt_mode>0||r->quality.color_mode>0;
+}
+static void compute_present_rect(int outw,int outh,int natw,int nath,int aspect_mode,
+                                 int *x0,int *y0,int *x1,int *y1) {
+    if(aspect_mode==2) { *x0=0;*y0=0;*x1=outw;*y1=outh; return; }
+    if(aspect_mode==1 && natw>0 && nath>0 && outw>=natw && outh>=nath) {
+        int kx=outw/natw,ky=outh/nath,k=kx<ky?kx:ky;
+        if(k<1)k=1;
+        int w=natw*k,h=nath*k;
+        *x0=(outw-w)/2;*y0=(outh-h)/2;*x1=*x0+w;*y1=*y0+h;
+        return;
+    }
+    *x0=0;*y0=0;*x1=outw;*y1=outh;
+    if(outw*3<=outh*4){int h=outw*3/4;*y0=(outh-h)/2;*y1=*y0+h;}
+    else{int w=outh*4/3;*x0=(outw-w)/2;*x1=*x0+w;}
 }
 static unsigned quality_scale(const saturn_vk_renderer *r) {
     unsigned scale=r->quality.internal_scale>0?(unsigned)r->quality.internal_scale:1u;
@@ -287,9 +371,24 @@ static int has_device_extension(VkPhysicalDevice p, const char *name)
     return found;
 }
 
-static int choose_device(saturn_vk_renderer *r, char *error, size_t error_size)
+static int resolve_gpu_preference(int gpu_preference)
+{
+    const char *env = getenv("SATURN_VK_GPU");
+    if (env && *env) {
+        if (!strcmp(env, "igpu") || !strcmp(env, "integrated") || !strcmp(env, "eco") || !strcmp(env, "1"))
+            return 1;
+        if (!strcmp(env, "dgpu") || !strcmp(env, "discrete") || !strcmp(env, "2"))
+            return 2;
+        if (!strcmp(env, "auto") || !strcmp(env, "0"))
+            return 0;
+    }
+    return gpu_preference;
+}
+
+static int choose_device(saturn_vk_renderer *r, int gpu_preference, char *error, size_t error_size)
 {
     uint32_t n = 0;
+    int pref = resolve_gpu_preference(gpu_preference);
     VK_CHECK(vkEnumeratePhysicalDevices(r->instance, &n, NULL));
     if (!n) { set_error(error, error_size, "No Vulkan physical device found"); goto fail; }
     VkPhysicalDevice *list = malloc((size_t)n * sizeof *list);
@@ -298,8 +397,11 @@ static int choose_device(saturn_vk_renderer *r, char *error, size_t error_size)
     int best_score = -1;
     for (uint32_t d = 0; d < n; d++) {
         uint32_t qn = 0;
-        VkPhysicalDeviceProperties pp;
-        vkGetPhysicalDeviceProperties(list[d], &pp);
+        VkPhysicalDeviceIDProperties idp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES };
+        VkPhysicalDeviceProperties2 pp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2 };
+        pp2.pNext = &idp;
+        vkGetPhysicalDeviceProperties2(list[d], &pp2);
+        const VkPhysicalDeviceProperties *pp = &pp2.properties;
         if (!has_device_extension(list[d], VK_KHR_SWAPCHAIN_EXTENSION_NAME)) continue;
         vkGetPhysicalDeviceQueueFamilyProperties(list[d], &qn, NULL);
         VkQueueFamilyProperties *qp = malloc((size_t)qn * sizeof *qp);
@@ -310,11 +412,24 @@ static int choose_device(saturn_vk_renderer *r, char *error, size_t error_size)
             vkGetPhysicalDeviceSurfaceSupportKHR(list[d], q, r->surface, &present);
             if (!present || !(qp[q].queueFlags & VK_QUEUE_COMPUTE_BIT) ||
                 !(qp[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) continue;
-            int score = pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 300
-                      : pp.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 200 : 100;
+            int score;
+            if (pref == 1) {
+                score = pp->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 300
+                      : pp->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 200 : 100;
+            } else {
+                score = pp->deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ? 300
+                      : pp->deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU ? 200 : 100;
+            }
             if (score > best_score) {
                 best_score = score; r->physical = list[d]; r->queue_family = q;
-                strncpy(r->device_name, pp.deviceName, sizeof r->device_name - 1);
+                r->device_type = pp->deviceType;
+                r->device_vendor_id = pp->vendorID;
+                strncpy(r->device_name, pp->deviceName, sizeof r->device_name - 1);
+                r->device_name[sizeof r->device_name - 1] = '\0';
+#ifdef _WIN32
+                r->device_luid_valid = idp.deviceLUIDValid != VK_FALSE;
+                if (r->device_luid_valid) memcpy(r->device_luid, idp.deviceLUID, 8);
+#endif
             }
         }
         free(qp);
@@ -325,6 +440,287 @@ static int choose_device(saturn_vk_renderer *r, char *error, size_t error_size)
 fail:
     return 0;
 }
+
+#ifdef _WIN32
+static void dxgi_destroy_targets(saturn_vk_renderer *r)
+{
+    if (r->overlay) game_overlay_vk_clear_targets(r->overlay);
+    for (uint32_t i = 0; i < DXGI_SHARED_SLOTS; i++) {
+        if (r->device && r->swap_images && i < r->swap_count && r->swap_images[i])
+            vkDestroyImage(r->device, r->swap_images[i], NULL);
+        if (r->device && r->dxgi_vk_mem[i])
+            vkFreeMemory(r->device, r->dxgi_vk_mem[i], NULL);
+        r->dxgi_vk_mem[i] = VK_NULL_HANDLE;
+        if (r->dxgi_handles[i]) {
+            CloseHandle(r->dxgi_handles[i]);
+            r->dxgi_handles[i] = NULL;
+        }
+        if (r->dxgi_tex[i]) {
+            ID3D11Texture2D_Release(r->dxgi_tex[i]);
+            r->dxgi_tex[i] = NULL;
+        }
+        if (r->dxgi_query[i]) {
+            ID3D11Query_Release(r->dxgi_query[i]);
+            r->dxgi_query[i] = NULL;
+        }
+        r->dxgi_query_pending[i] = 0;
+    }
+    free(r->swap_images);
+    r->swap_images = NULL;
+    r->swap_count = 0;
+    r->dxgi_next_idx = 0;
+}
+
+static void dxgi_shutdown(saturn_vk_renderer *r)
+{
+    dxgi_destroy_targets(r);
+    if (r->d3d_ctx) {
+        ID3D11DeviceContext_ClearState(r->d3d_ctx);
+        ID3D11DeviceContext_Flush(r->d3d_ctx);
+    }
+    if (r->dxgi_swapchain) { IDXGISwapChain1_Release(r->dxgi_swapchain); r->dxgi_swapchain = NULL; }
+    if (r->d3d_ctx)        { ID3D11DeviceContext_Release(r->d3d_ctx);    r->d3d_ctx = NULL; }
+    if (r->d3d_device)     { ID3D11Device_Release(r->d3d_device);        r->d3d_device = NULL; }
+    if (r->dxgi_factory)   { IDXGIFactory5_Release(r->dxgi_factory);     r->dxgi_factory = NULL; }
+    if (r->d3d11_dll)      { FreeLibrary(r->d3d11_dll);                  r->d3d11_dll = NULL; }
+    if (r->dxgi_dll)       { FreeLibrary(r->dxgi_dll);                   r->dxgi_dll = NULL; }
+    r->dxgi_hwnd = NULL;
+    r->use_dxgi = 0;
+}
+
+static int dxgi_get_client_extent(saturn_vk_renderer *r, VkExtent2D *out)
+{
+    RECT rc;
+    if (r->dxgi_hwnd && GetClientRect(r->dxgi_hwnd, &rc)) {
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w <= 0 || h <= 0) return 0;
+        out->width = (uint32_t)w;
+        out->height = (uint32_t)h;
+        return 1;
+    }
+    int dw = 0, dh = 0;
+    SDL_Vulkan_GetDrawableSize(r->window, &dw, &dh);
+    if (dw <= 0 || dh <= 0) return 0;
+    out->width = (uint32_t)dw;
+    out->height = (uint32_t)dh;
+    return 1;
+}
+
+static int dxgi_init_device(saturn_vk_renderer *r)
+{
+    SDL_SysWMinfo wmi;
+    SDL_VERSION(&wmi.version);
+    if (!SDL_GetWindowWMInfo(r->window, &wmi) || wmi.subsystem != SDL_SYSWM_WINDOWS || !wmi.info.win.window)
+        return 0;
+    r->dxgi_hwnd = wmi.info.win.window;
+    r->dxgi_dll = LoadLibraryA("dxgi.dll");
+    r->d3d11_dll = LoadLibraryA("d3d11.dll");
+    if (!r->dxgi_dll || !r->d3d11_dll) { dxgi_shutdown(r); return 0; }
+    pfn_CreateDXGIFactory1 pCreateFactory =
+        (pfn_CreateDXGIFactory1)(void *)GetProcAddress(r->dxgi_dll, "CreateDXGIFactory1");
+    pfn_D3D11CreateDevice pCreateDevice =
+        (pfn_D3D11CreateDevice)(void *)GetProcAddress(r->d3d11_dll, "D3D11CreateDevice");
+    if (!pCreateFactory || !pCreateDevice) { dxgi_shutdown(r); return 0; }
+
+    if (FAILED(pCreateFactory(&kIID_IDXGIFactory5, (void **)&r->dxgi_factory)) || !r->dxgi_factory) {
+        dxgi_shutdown(r);
+        return 0;
+    }
+    IDXGIAdapter1 *adapter = NULL;
+    for (UINT i = 0; ; i++) {
+        IDXGIAdapter1 *cand = NULL;
+        if (FAILED(IDXGIFactory5_EnumAdapters1(r->dxgi_factory, i, &cand)) || !cand) break;
+        DXGI_ADAPTER_DESC1 desc;
+        if (SUCCEEDED(IDXGIAdapter1_GetDesc1(cand, &desc))) {
+            int match = r->device_luid_valid
+                ? (memcmp(&desc.AdapterLuid, r->device_luid, 8) == 0)
+                : (desc.VendorId == r->device_vendor_id);
+            if (match && !adapter) { adapter = cand; continue; }
+        }
+        IDXGIAdapter1_Release(cand);
+    }
+    if (!adapter) { dxgi_shutdown(r); return 0; }
+
+    D3D_FEATURE_LEVEL fl = D3D_FEATURE_LEVEL_11_0;
+    HRESULT hr = pCreateDevice((IDXGIAdapter *)adapter, D3D_DRIVER_TYPE_UNKNOWN,
+        NULL, 0, NULL, 0, D3D11_SDK_VERSION, &r->d3d_device, &fl, &r->d3d_ctx);
+    IDXGIAdapter1_Release(adapter);
+    if (FAILED(hr) || !r->d3d_device || !r->d3d_ctx) { dxgi_shutdown(r); return 0; }
+
+    /* DXGI_SWAP_EFFECT_FLIP_DISCARD with Present(0, 0) (no ALLOW_TEARING) is
+     * Windows's tear-free triple-buffered mailbox/fast-sync mode: DWM latches
+     * complete frames on VBlank (zero tearing) without blocking or quantizing
+     * 59.83 Hz gameplay to 50/30 FPS. Only opt into tearing if requested. */
+    r->dxgi_allow_tearing = 0;
+    if (getenv("SATURN_DXGI_TEARING") && strcmp(getenv("SATURN_DXGI_TEARING"), "0") != 0) {
+        BOOL tearing = FALSE;
+        if (SUCCEEDED(IDXGIFactory5_CheckFeatureSupport(r->dxgi_factory,
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING, &tearing, sizeof tearing))) {
+            r->dxgi_allow_tearing = tearing ? 1 : 0;
+        }
+    }
+    return 1;
+}
+
+static int dxgi_create_targets(saturn_vk_renderer *r, VkExtent2D extent,
+                               char *error, size_t error_size)
+{
+    if (!r->vk_get_win32_mem_props) {
+        set_error(error, error_size, "vkGetMemoryWin32HandlePropertiesKHR unavailable");
+        goto fail;
+    }
+    r->swap_images = calloc(DXGI_SHARED_SLOTS, sizeof *r->swap_images);
+    if (!r->swap_images) { set_error(error, error_size, "out of memory"); goto fail; }
+    r->swap_count = DXGI_SHARED_SLOTS;
+    r->swap_format = VK_FORMAT_B8G8R8A8_UNORM;
+    r->swap_extent = extent;
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof td);
+    td.Width = extent.width;
+    td.Height = extent.height;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags = D3D11_RESOURCE_MISC_SHARED_NTHANDLE | D3D11_RESOURCE_MISC_SHARED;
+
+    D3D11_QUERY_DESC qd;
+    memset(&qd, 0, sizeof qd);
+    qd.Query = D3D11_QUERY_EVENT;
+
+    for (uint32_t i = 0; i < DXGI_SHARED_SLOTS; i++) {
+        HRESULT hr = ID3D11Device_CreateTexture2D(r->d3d_device, &td, NULL, &r->dxgi_tex[i]);
+        if (FAILED(hr) || !r->dxgi_tex[i]) {
+            set_error(error, error_size, "D3D11 shared texture creation failed (0x%08lX)", (unsigned long)hr);
+            goto fail;
+        }
+        IDXGIResource1 *res1 = NULL;
+        hr = ID3D11Texture2D_QueryInterface(r->dxgi_tex[i], &kIID_IDXGIResource1, (void **)&res1);
+        if (FAILED(hr) || !res1) {
+            set_error(error, error_size, "IDXGIResource1 query failed (0x%08lX)", (unsigned long)hr);
+            goto fail;
+        }
+        hr = IDXGIResource1_CreateSharedHandle(res1, NULL,
+            DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE, NULL, &r->dxgi_handles[i]);
+        IDXGIResource1_Release(res1);
+        if (FAILED(hr) || !r->dxgi_handles[i]) {
+            set_error(error, error_size, "CreateSharedHandle failed (0x%08lX)", (unsigned long)hr);
+            goto fail;
+        }
+
+        VkExternalMemoryImageCreateInfo emi = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO };
+        emi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        VkImageCreateInfo ici = { VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO };
+        ici.pNext = &emi;
+        ici.imageType = VK_IMAGE_TYPE_2D;
+        ici.format = VK_FORMAT_B8G8R8A8_UNORM;
+        ici.extent.width = extent.width;
+        ici.extent.height = extent.height;
+        ici.extent.depth = 1;
+        ici.mipLevels = 1;
+        ici.arrayLayers = 1;
+        ici.samples = VK_SAMPLE_COUNT_1_BIT;
+        ici.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ici.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VK_CHECK(vkCreateImage(r->device, &ici, NULL, &r->swap_images[i]));
+
+        VkMemoryRequirements mr;
+        vkGetImageMemoryRequirements(r->device, r->swap_images[i], &mr);
+        VkMemoryWin32HandlePropertiesKHR hprops = { VK_STRUCTURE_TYPE_MEMORY_WIN32_HANDLE_PROPERTIES_KHR };
+        VK_CHECK(r->vk_get_win32_mem_props(r->device,
+            VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT, r->dxgi_handles[i], &hprops));
+        uint32_t mt = find_memory(r, mr.memoryTypeBits & hprops.memoryTypeBits,
+                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (mt == UINT32_MAX) mt = find_memory(r, mr.memoryTypeBits & hprops.memoryTypeBits, 0);
+        if (mt == UINT32_MAX) {
+            set_error(error, error_size, "No compatible Vulkan memory type for D3D11 shared texture");
+            goto fail;
+        }
+        VkMemoryDedicatedAllocateInfo dai = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+        dai.image = r->swap_images[i];
+        VkImportMemoryWin32HandleInfoKHR imp = { VK_STRUCTURE_TYPE_IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR };
+        imp.pNext = &dai;
+        imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT;
+        imp.handle = r->dxgi_handles[i];
+        VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        mai.pNext = &imp;
+        mai.allocationSize = mr.size;
+        mai.memoryTypeIndex = mt;
+        VK_CHECK(vkAllocateMemory(r->device, &mai, NULL, &r->dxgi_vk_mem[i]));
+        VK_CHECK(vkBindImageMemory(r->device, r->swap_images[i], r->dxgi_vk_mem[i], 0));
+
+        (void)ID3D11Device_CreateQuery(r->d3d_device, &qd, &r->dxgi_query[i]);
+        r->dxgi_query_pending[i] = 0;
+    }
+
+    if (r->overlay &&
+        (!game_overlay_vk_set_format(r->overlay, r->swap_format, error, error_size) ||
+         !game_overlay_vk_set_targets(r->overlay, r->swap_images, r->swap_count, r->swap_extent, error, error_size)))
+        goto fail;
+    return 1;
+fail:
+    dxgi_destroy_targets(r);
+    return 0;
+}
+
+static int dxgi_create_swapchain(saturn_vk_renderer *r, char *error, size_t error_size)
+{
+    VkExtent2D extent = { 960u, 720u };
+    if (!dxgi_get_client_extent(r, &extent)) {
+        int w = 0, h = 0;
+        SDL_GetWindowSize(r->window, &w, &h);
+        extent.width = (uint32_t)(w > 0 ? w : 960);
+        extent.height = (uint32_t)(h > 0 ? h : 720);
+    }
+    DXGI_SWAP_CHAIN_DESC1 scd;
+    memset(&scd, 0, sizeof scd);
+    scd.Width = extent.width;
+    scd.Height = extent.height;
+    scd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    scd.SampleDesc.Count = 1;
+    scd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    scd.BufferCount = 3;
+    scd.Scaling = DXGI_SCALING_STRETCH;
+    scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
+    scd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
+    scd.Flags = r->dxgi_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+
+    HRESULT hr = IDXGIFactory5_CreateSwapChainForHwnd(r->dxgi_factory,
+        (IUnknown *)r->d3d_device, r->dxgi_hwnd, &scd, NULL, NULL, &r->dxgi_swapchain);
+    if (FAILED(hr) || !r->dxgi_swapchain) {
+        set_error(error, error_size, "DXGI CreateSwapChainForHwnd failed (0x%08lX)", (unsigned long)hr);
+        return 0;
+    }
+    IDXGIFactory5_MakeWindowAssociation(r->dxgi_factory, r->dxgi_hwnd, DXGI_MWA_NO_ALT_ENTER);
+    if (!dxgi_create_targets(r, extent, error, error_size)) return 0;
+    fprintf(stderr, "[video] presentation dxgi-flip-discard (zero-copy D3D11 bridge), tearing=%d, %ux%u\n",
+            r->dxgi_allow_tearing, extent.width, extent.height);
+    return 1;
+}
+
+static int dxgi_resize_swapchain(saturn_vk_renderer *r, VkExtent2D extent,
+                                 char *error, size_t error_size)
+{
+    vkDeviceWaitIdle(r->device);
+    dxgi_destroy_targets(r);
+    ID3D11DeviceContext_ClearState(r->d3d_ctx);
+    ID3D11DeviceContext_Flush(r->d3d_ctx);
+    HRESULT hr = IDXGISwapChain1_ResizeBuffers(r->dxgi_swapchain, 0,
+        extent.width, extent.height, DXGI_FORMAT_UNKNOWN,
+        r->dxgi_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u);
+    if (FAILED(hr)) {
+        set_error(error, error_size, "DXGI ResizeBuffers failed (0x%08lX)", (unsigned long)hr);
+        return 0;
+    }
+    return dxgi_create_targets(r, extent, error, error_size);
+}
+#endif
 
 static void destroy_swapchain(saturn_vk_renderer *r)
 {
@@ -364,8 +760,11 @@ static int create_swapchain(saturn_vk_renderer *r, char *error, size_t error_siz
     /* Mailbox displays complete images without queuing several old pictures.
      * Keep a nonblocking fallback for hosts without mailbox support. */
     const char *requested=getenv("SATURN_PRESENT_MODE");
-    if(immediate)mode=VK_PRESENT_MODE_IMMEDIATE_KHR;
-    if(mailbox && (!requested || strcmp(requested,"immediate")))mode=VK_PRESENT_MODE_MAILBOX_KHR;
+    if(requested && !strcmp(requested,"fifo")) mode=VK_PRESENT_MODE_FIFO_KHR;
+    else {
+        if(immediate)mode=VK_PRESENT_MODE_IMMEDIATE_KHR;
+        if(mailbox && (!requested || strcmp(requested,"immediate")))mode=VK_PRESENT_MODE_MAILBOX_KHR;
+    }
     free(modes); modes = NULL;
 
     VkExtent2D extent = caps.currentExtent;
@@ -491,8 +890,9 @@ static int queue_vdp1(void *userdata, const saturn_vk_vdp1_op *op)
 
 static void reset_vdp1(void *userdata) { (void)userdata; }
 
-saturn_vk_renderer *saturn_vk_create(SDL_Window *window, saturn *s,
-                                     char *error, size_t error_size)
+saturn_vk_renderer *saturn_vk_create_with_gpu(SDL_Window *window, saturn *s,
+                                              int gpu_preference,
+                                              char *error, size_t error_size)
 {
     saturn_vk_renderer *r = calloc(1, sizeof *r);
     uint32_t ext_count = 0;
@@ -521,18 +921,55 @@ saturn_vk_renderer *saturn_vk_create(SDL_Window *window, saturn *s,
     if (!SDL_Vulkan_CreateSurface(window, r->instance, &r->surface)) {
         set_error(error, error_size, "SDL_Vulkan_CreateSurface: %s", SDL_GetError()); goto fail;
     }
-    if (!choose_device(r, error, error_size)) goto fail;
+    if (!choose_device(r, gpu_preference, error, error_size)) goto fail;
+
+#ifdef _WIN32
+    {
+        const char *dxgi_env = getenv("SATURN_VK_DXGI");
+        int want_dxgi = (r->device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU &&
+                         r->device_vendor_id == 0x8086u);
+        if (dxgi_env && *dxgi_env) want_dxgi = strcmp(dxgi_env, "0") != 0;
+        if (want_dxgi &&
+            has_device_extension(r->physical, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) &&
+            dxgi_init_device(r)) {
+            r->use_dxgi = 1;
+            /* Release the Vulkan WSI surface before DXGI claims the HWND. */
+            if (r->surface) {
+                vkDestroySurfaceKHR(r->instance, r->surface, NULL);
+                r->surface = VK_NULL_HANDLE;
+            }
+        }
+    }
+#endif
 
     float priority = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qci.queueFamilyIndex = r->queue_family; qci.queueCount = 1; qci.pQueuePriorities = &priority;
-    const char *dev_ext[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    const char *dev_ext[2];
+    uint32_t dev_ext_count = 0;
+#ifdef _WIN32
+    if (r->use_dxgi) {
+        dev_ext[dev_ext_count++] = VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME;
+    } else
+#endif
+    {
+        dev_ext[dev_ext_count++] = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
+    }
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = dev_ext;
+    dci.enabledExtensionCount = dev_ext_count; dci.ppEnabledExtensionNames = dev_ext;
     VK_CHECK(vkCreateDevice(r->physical, &dci, NULL, &r->device));
     vkGetDeviceQueue(r->device, r->queue_family, 0, &r->queue);
-    if (!create_swapchain(r, error, error_size)) goto fail;
+#ifdef _WIN32
+    if (r->use_dxgi) {
+        r->vk_get_win32_mem_props = (PFN_vkGetMemoryWin32HandlePropertiesKHR)
+            vkGetDeviceProcAddr(r->device, "vkGetMemoryWin32HandlePropertiesKHR");
+        if (!dxgi_create_swapchain(r, error, error_size)) goto fail;
+    } else
+#endif
+    {
+        if (!create_swapchain(r, error, error_size)) goto fail;
+    }
 
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pci.queueFamilyIndex = r->queue_family; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -594,7 +1031,8 @@ saturn_vk_renderer *saturn_vk_create(SDL_Window *window, saturn *s,
     if(!create_compute(r,"vdp1.comp.spv",r->pipeline_layout,&r->vdp1_pipeline,error,error_size)||!create_compute(r,"vdp2.comp.spv",r->pipeline_layout,&r->vdp2_pipeline,error,error_size))goto fail;
 
     saturn_vdp1_gpu_sink sink={r,queue_vdp1,reset_vdp1};vdp1_gpu_bind(s,&sink);
-    fprintf(stderr,"[video] Vulkan: %s (VDP1 compute + VDP2 compute + swapchain)\n",r->device_name);
+    fprintf(stderr,"[video] Vulkan: %s (VDP1 compute + VDP2 compute + %s)\n",
+            r->device_name, saturn_vk_uses_dxgi(r) ? "D3D11/DXGI zero-copy present" : "swapchain");
     return r;
 fail:
     free(extensions); saturn_vk_destroy(r); return NULL;
@@ -629,13 +1067,40 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
     vkbuf *meshbuffer=enhanced_geometry?&r->quality_mesh:&r->mesh;
     if(r->present_pending&&!saturn_vk_present(r,error,error_size))return 0;
     if(width<1)width=320;if(height<1)height=224;if(width>704)width=704;if(height>512)height=512;
+    int vk_timing = getenv("SATURN_VK_TIMING") != NULL;
+    uint64_t t0 = vk_timing ? SDL_GetPerformanceCounter() : 0, t1 = t0, t2 = t0, t3 = t0;
     VK_CHECK(vkWaitForFences(r->device,1,&r->fence,VK_TRUE,UINT64_MAX));
-    int dw=0,dh=0;SDL_Vulkan_GetDrawableSize(r->window,&dw,&dh);
-    if(dw<=0||dh<=0)return 1;
-    if((uint32_t)dw!=r->swap_extent.width||(uint32_t)dh!=r->swap_extent.height){vkDeviceWaitIdle(r->device);destroy_swapchain(r);if(!create_swapchain(r,error,error_size))goto fail;}
+    if (vk_timing) t1 = SDL_GetPerformanceCounter();
     uint32_t image_index=0;
-    if(!r->core_only) { VkResult ar=vkAcquireNextImageKHR(r->device,r->swapchain,UINT64_MAX,r->acquired,VK_NULL_HANDLE,&image_index);
-    if(ar==VK_ERROR_OUT_OF_DATE_KHR){vkDeviceWaitIdle(r->device);destroy_swapchain(r);return create_swapchain(r,error,error_size);}if(ar!=VK_SUCCESS&&ar!=VK_SUBOPTIMAL_KHR){set_error(error,error_size,"vkAcquireNextImageKHR failed (%d)",(int)ar);goto fail;} }
+#ifdef _WIN32
+    if (r->use_dxgi) {
+        VkExtent2D cur_ext = { 0, 0 };
+        if (!dxgi_get_client_extent(r, &cur_ext)) return 1;
+        if (cur_ext.width != r->swap_extent.width || cur_ext.height != r->swap_extent.height) {
+            if (!dxgi_resize_swapchain(r, cur_ext, error, error_size)) goto fail;
+        }
+        if (!r->core_only) {
+            image_index = r->dxgi_next_idx;
+            r->dxgi_next_idx = (r->dxgi_next_idx + 1u) % DXGI_SHARED_SLOTS;
+            if (r->dxgi_query[image_index] && r->dxgi_query_pending[image_index]) {
+                while (ID3D11DeviceContext_GetData(r->d3d_ctx,
+                           (ID3D11Asynchronous *)r->dxgi_query[image_index],
+                           NULL, 0, 0) == S_FALSE) {
+                    SwitchToThread();
+                }
+                r->dxgi_query_pending[image_index] = 0;
+            }
+        }
+    } else
+#endif
+    {
+        int dw=0,dh=0;SDL_Vulkan_GetDrawableSize(r->window,&dw,&dh);
+        if(dw<=0||dh<=0)return 1;
+        if((uint32_t)dw!=r->swap_extent.width||(uint32_t)dh!=r->swap_extent.height){vkDeviceWaitIdle(r->device);destroy_swapchain(r);if(!create_swapchain(r,error,error_size))goto fail;}
+        if(!r->core_only) { VkResult ar=vkAcquireNextImageKHR(r->device,r->swapchain,UINT64_MAX,r->acquired,VK_NULL_HANDLE,&image_index);
+        if(ar==VK_ERROR_OUT_OF_DATE_KHR){vkDeviceWaitIdle(r->device);destroy_swapchain(r);return create_swapchain(r,error,error_size);}if(ar!=VK_SUCCESS&&ar!=VK_SUBOPTIMAL_KHR){set_error(error,error_size,"vkAcquireNextImageKHR failed (%d)",(int)ar);goto fail;} }
+    }
+    if (vk_timing) t2 = SDL_GetPerformanceCounter();
 
     /* Generated pictures reuse the canonical field's immutable VRAM upload.
      * The field worker writes guest RAM, never these GPU input buffers. */
@@ -664,7 +1129,7 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
         memcpy(r->v1ram.map,r->picture_vram,VDP1_VRAM_SZ);
         r->picture_vram_pending=0;
     }
-    uint32_t *rp=r->params.map;for(uint32_t i=0;i<256;i++)rp[i]=s->vdp2_reg[i];rp[256]=(uint32_t)width;rp[257]=(uint32_t)height;rp[258]=(uint32_t)(s->fb_draw^1);rp[259]=draw_count;rp[260]=s->layer_mask?s->layer_mask:0x3fu;rp[261]=getenv("SATURN_VK_VDP1_ONLY")?1u:0u;vcell_gpu_params(s,rp);rp[266]=getenv("SATURN_MESHBLEND")?1u:0u;
+    uint32_t *rp=r->params.map;for(uint32_t i=0;i<256;i++)rp[i]=s->vdp2_reg[i];rp[256]=(uint32_t)width;rp[257]=(uint32_t)height;rp[258]=(uint32_t)(s->fb_draw^1);rp[259]=draw_count;rp[260]=s->layer_mask?s->layer_mask:0x3fu;rp[261]=getenv("SATURN_VK_VDP1_ONLY")?1u:0u;vcell_gpu_params(s,rp);rp[266]=(r->quality.mesh_transparency||getenv("SATURN_MESHBLEND"))?1u:0u;
     rp[267]=0;rp[268]=0;
     rp[269]=render_scale;rp[270]=enhanced_geometry?render_scale:1u;
     rp[271]=enhanced?(uint32_t)r->quality.texture_filter:0u;
@@ -686,6 +1151,24 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
     if(!build_tiles(r,draw_ops,draw_count,error,error_size))goto fail;
     uint32_t *gf=r->fb.map;
 
+    int x0=0,y0=0,x1=(int)r->swap_extent.width,y1=(int)r->swap_extent.height;
+    int use_display_post=!r->core_only&&display_post_active(r);
+    if(!r->core_only) {
+        compute_present_rect((int)r->swap_extent.width,(int)r->swap_extent.height,width,height,r->quality.aspect_mode,&x0,&y0,&x1,&y1);
+    }
+    if(use_display_post) {
+        int vp_w=x1-x0,vp_h=y1-y0;
+        VkImageView src_view=(enhanced&&(r->quality.antialiasing||r->quality.model_smoothing))?r->resolved_view:(enhanced?r->quality_view:r->output_view);
+        if(!present_resources(r,vp_w,vp_h,error,error_size))goto fail;
+        if(r->present_bound_src!=src_view) {
+            VkDescriptorImageInfo pimgs[2]={{VK_NULL_HANDLE,src_view,VK_IMAGE_LAYOUT_GENERAL},{VK_NULL_HANDLE,r->present_view,VK_IMAGE_LAYOUT_GENERAL}};
+            VkWriteDescriptorSet pwr[2];memset(pwr,0,sizeof pwr);
+            for(unsigned i=0;i<2;i++){pwr[i].sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;pwr[i].dstSet=r->present_desc;pwr[i].dstBinding=i;pwr[i].descriptorCount=1;pwr[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;pwr[i].pImageInfo=&pimgs[i];}
+            vkUpdateDescriptorSets(r->device,2,pwr,0,NULL);
+            r->present_bound_src=src_view;
+        }
+    }
+
     VK_CHECK(vkResetFences(r->device,1,&r->fence));VK_CHECK(vkResetCommandBuffer(r->command,0));
     VkCommandBufferBeginInfo bi={VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};bi.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;VK_CHECK(vkBeginCommandBuffer(r->command,&bi));
     int output_ready=enhanced?r->quality_ready:r->output_ready;
@@ -697,12 +1180,33 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
         initialized.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
         vkCmdPipelineBarrier(r->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,1,&initialized,0,NULL,0,NULL);
     }
-    image_barrier(r->command,output,output_ready?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,0,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-    if(enhanced)r->quality_ready=1;else r->output_ready=1;
+    /* When running enhanced presentation without interpolation, the core_only
+     * pass only needs to update the canonical 1x VDP1 framebuffer; its 1x VDP2
+     * scanout image is never displayed unless diagnostic capture is enabled. */
+    int skip_core_vdp2 = r->core_only && quality_active(r) && !r->interpolate &&
+                         !getenv("SATURN_VK_CAPTURE");
+    if (!skip_core_vdp2) {
+        image_barrier(r->command,output,output_ready?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,0,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        if(enhanced)r->quality_ready=1;else r->output_ready=1;
+    }
     vkCmdBindDescriptorSets(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->pipeline_layout,0,1,&descriptor,0,NULL);
     vkCmdBindPipeline(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->vdp1_pipeline);
     unsigned v1scale=enhanced_geometry?render_scale:1u;
-    vkCmdDispatch(r->command,64u*v1scale,32u*v1scale,1);
+    /* Bound VDP1 dispatch to the actual area touched by draw_ops (plus display
+     * size) so 320x224 games at 4x do not shade ~45% off-screen framebuffer pixels. */
+    int v1_max_x = width < 512 ? width : 512;
+    int v1_max_y = height < 256 ? height : 256;
+    for (unsigned i = 0; i < draw_count; i++) {
+        int bx0, by0, bx1, by1;
+        if (op_bounds(&draw_ops[i], &bx0, &by0, &bx1, &by1)) {
+            if (bx1 + 1 > v1_max_x) v1_max_x = bx1 + 1;
+            if (by1 + 1 > v1_max_y) v1_max_y = by1 + 1;
+        }
+    }
+    if (v1_max_x > 512) v1_max_x = 512;
+    if (v1_max_y > 256) v1_max_y = 256;
+    if (draw_count > 0 || !r->core_only)
+        vkCmdDispatch(r->command, ((uint32_t)v1_max_x * v1scale + 7u) / 8u, ((uint32_t)v1_max_y * v1scale + 7u) / 8u, 1);
     VkBufferMemoryBarrier bb[2];memset(bb,0,sizeof bb);for(int i=0;i<2;i++){bb[i].sType=VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;bb[i].srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;bb[i].dstAccessMask=VK_ACCESS_SHADER_READ_BIT;bb[i].srcQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;bb[i].dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;bb[i].buffer=i?meshbuffer->buffer:framebuffer->buffer;bb[i].size=VK_WHOLE_SIZE;}
     vkCmdPipelineBarrier(r->command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,0,0,NULL,2,bb,0,NULL);
     if(r->core_only && r->interpolate) {
@@ -714,7 +1218,10 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
         vkCmdPipelineBarrier(r->command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,1,&ready,0,NULL,0,NULL);
     }
     /* Keep the canonical composite available for diagnostic readback. */
-    vkCmdBindPipeline(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->vdp2_pipeline);vkCmdDispatch(r->command,((uint32_t)width*render_scale+7u)/8u,((uint32_t)height*render_scale+7u)/8u,1);
+    if (!skip_core_vdp2) {
+        vkCmdBindPipeline(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->vdp2_pipeline);
+        vkCmdDispatch(r->command,((uint32_t)width*render_scale+7u)/8u,((uint32_t)height*render_scale+7u)/8u,1);
+    }
     if(r->replaying && r->interpolate && !enhanced) {
         for(int i=0;i<2;i++){bb[i].srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;bb[i].dstAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;}
         vkCmdPipelineBarrier(r->command,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,NULL,2,bb,0,NULL);
@@ -727,7 +1234,7 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
         image_barrier(r->command,r->quality_output,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         image_barrier(r->command,r->quality_resolved,r->resolved_ready?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,0,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         r->resolved_ready=1;
-        int32_t post[5]={width*(int)render_scale,height*(int)render_scale,width*(int)internal_scale,height*(int)internal_scale,r->quality.antialiasing};
+        int32_t post[12]={width*(int)render_scale,height*(int)render_scale,width*(int)internal_scale,height*(int)internal_scale,r->quality.antialiasing,0,0,0,0,0,width,height};
         vkCmdBindPipeline(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->post_pipeline);
         vkCmdBindDescriptorSets(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->post_layout,0,1,&r->post_desc,0,NULL);
         vkCmdPushConstants(r->command,r->post_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof post,post);
@@ -736,19 +1243,82 @@ int saturn_vk_render(saturn_vk_renderer *r, saturn *s, int width, int height,
     }
     r->presented_output=output;r->presented_width=width*(int)internal_scale;r->presented_height=height*(int)internal_scale;
     if(!r->core_only) {
-    image_barrier(r->command,output,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+    VkImage blit_src=output;
+    int blit_w=width*(int)internal_scale,blit_h=height*(int)internal_scale;
+    VkFilter blit_filter=(r->quality.present_filter==2)?VK_FILTER_LINEAR:VK_FILTER_NEAREST;
+    if(use_display_post) {
+        int vp_w=x1-x0,vp_h=y1-y0;
+        image_barrier(r->command,output,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        image_barrier(r->command,r->present_output,r->present_output_ready?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,0,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        r->present_output_ready=1;
+        int32_t post[12]={blit_w,blit_h,vp_w,vp_h,0,1,r->quality.present_filter,r->quality.pixel_upscaler,r->quality.crt_mode,r->quality.color_mode,width,height};
+        vkCmdBindPipeline(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->post_pipeline);
+        vkCmdBindDescriptorSets(r->command,VK_PIPELINE_BIND_POINT_COMPUTE,r->post_layout,0,1,&r->present_desc,0,NULL);
+        vkCmdPushConstants(r->command,r->post_layout,VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof post,post);
+        vkCmdDispatch(r->command,((unsigned)vp_w+7u)/8u,((unsigned)vp_h+7u)/8u,1);
+        blit_src=r->present_output;blit_w=vp_w;blit_h=vp_h;blit_filter=VK_FILTER_NEAREST;
+    }
+    image_barrier(r->command,blit_src,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
     image_barrier(r->command,r->swap_images[image_index],VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
     VkClearColorValue black={{0,0,0,1}};VkImageSubresourceRange sr={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};vkCmdClearColorImage(r->command,r->swap_images[image_index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,&black,1,&sr);
-    int outw=(int)r->swap_extent.width,outh=(int)r->swap_extent.height,x0=0,y0=0,x1=outw,y1=outh;if(outw*3<=outh*4){y1=outw*3/4;y0=(outh-y1)/2;y1+=y0;}else{x1=outh*4/3;x0=(outw-x1)/2;x1+=x0;}
-    VkImageBlit bl={0};bl.srcSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;bl.srcSubresource.layerCount=1;bl.srcOffsets[1].x=width*(int)internal_scale;bl.srcOffsets[1].y=height*(int)internal_scale;bl.srcOffsets[1].z=1;bl.dstSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;bl.dstSubresource.layerCount=1;bl.dstOffsets[0].x=x0;bl.dstOffsets[0].y=y0;bl.dstOffsets[1].x=x1;bl.dstOffsets[1].y=y1;bl.dstOffsets[1].z=1;
-    vkCmdBlitImage(r->command,output,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,r->swap_images[image_index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&bl,VK_FILTER_NEAREST);
-    image_barrier(r->command,output,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    VkImageBlit bl={0};bl.srcSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;bl.srcSubresource.layerCount=1;bl.srcOffsets[1].x=blit_w;bl.srcOffsets[1].y=blit_h;bl.srcOffsets[1].z=1;bl.dstSubresource.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;bl.dstSubresource.layerCount=1;bl.dstOffsets[0].x=x0;bl.dstOffsets[0].y=y0;bl.dstOffsets[1].x=x1;bl.dstOffsets[1].y=y1;bl.dstOffsets[1].z=1;
+    vkCmdBlitImage(r->command,blit_src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,r->swap_images[image_index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&bl,blit_filter);
+    image_barrier(r->command,blit_src,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+    int drew_overlay = 0;
     if(r->overlay&&r->overlay_draw&&r->overlay_draw->command_count) {
         if(!game_overlay_vk_record(r->overlay,r->command,image_index,r->overlay_draw,error,error_size))goto fail;
-        image_barrier(r->command,r->swap_images[image_index],VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
-    } else image_barrier(r->command,r->swap_images[image_index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        drew_overlay = 1;
     }
-    VK_CHECK(vkEndCommandBuffer(r->command));VkPipelineStageFlags waitstage=VK_PIPELINE_STAGE_TRANSFER_BIT;VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO};si.waitSemaphoreCount=r->core_only?0:1;si.pWaitSemaphores=&r->acquired;si.pWaitDstStageMask=&waitstage;si.commandBufferCount=1;si.pCommandBuffers=&r->command;si.signalSemaphoreCount=r->core_only?0:1;si.pSignalSemaphores=r->core_only?NULL:&r->present_ready[image_index];VK_CHECK(vkQueueSubmit(r->queue,1,&si,r->fence));
+#ifdef _WIN32
+    if (r->use_dxgi) {
+        /* Release shared D3D11 image to external ownership in GENERAL layout so
+         * Intel resolves any auxiliary CCS compression and flushes writes before
+         * D3D11 CopyResource reads the surface. */
+        VkImageMemoryBarrier eb = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+        eb.oldLayout = drew_overlay ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        eb.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        eb.srcQueueFamilyIndex = r->queue_family;
+        eb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        eb.image = r->swap_images[image_index];
+        eb.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        eb.subresourceRange.levelCount = 1;
+        eb.subresourceRange.layerCount = 1;
+        eb.srcAccessMask = drew_overlay ? VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT : VK_ACCESS_TRANSFER_WRITE_BIT;
+        eb.dstAccessMask = 0;
+        vkCmdPipelineBarrier(r->command,
+            drew_overlay ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &eb);
+    } else
+#endif
+    if (drew_overlay) {
+        image_barrier(r->command,r->swap_images[image_index],VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,0,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    } else {
+        image_barrier(r->command,r->swap_images[image_index],VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,VK_ACCESS_TRANSFER_WRITE_BIT,0,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+    }
+    }
+    VK_CHECK(vkEndCommandBuffer(r->command));
+    VkPipelineStageFlags waitstage=VK_PIPELINE_STAGE_TRANSFER_BIT;
+    int vk_wsi_sync = !r->core_only
+#ifdef _WIN32
+        && !r->use_dxgi
+#endif
+        ;
+    VkSubmitInfo si={VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.waitSemaphoreCount=vk_wsi_sync?1:0;si.pWaitSemaphores=vk_wsi_sync?&r->acquired:NULL;si.pWaitDstStageMask=vk_wsi_sync?&waitstage:NULL;
+    si.commandBufferCount=1;si.pCommandBuffers=&r->command;
+    si.signalSemaphoreCount=vk_wsi_sync?1:0;si.pSignalSemaphores=vk_wsi_sync?&r->present_ready[image_index]:NULL;
+    VK_CHECK(vkQueueSubmit(r->queue,1,&si,r->fence));
+    if (vk_timing) {
+        t3 = SDL_GetPerformanceCounter();
+        double f = (double)SDL_GetPerformanceFrequency() / 1000.0;
+        double tot = (double)(t3 - t0) / f;
+        if (tot > 14.0) {
+            fprintf(stderr, "[vk-slow f%llu enh=%d core=%d ops=%u swap=%ux%u] tot=%.2fms fence=%.2f acq=%.2f rec+sub=%.2f\n",
+                    (unsigned long long)s->frames, enhanced, r->core_only, draw_count,
+                    r->swap_extent.width, r->swap_extent.height,
+                    tot, (double)(t1 - t0) / f, (double)(t2 - t1) / f, (double)(t3 - t2) / f);
+        }
+    }
     /* Do not serialize the host on the GPU here. The emulated machine writes
      * its own RAM/VRAM while this submission consumes the renderer's upload
      * buffers, so the next Saturn field can execute in parallel with this
@@ -791,8 +1361,54 @@ fail:
 int saturn_vk_present(saturn_vk_renderer *r, char *error, size_t error_size)
 {
     if(!r||!r->device)return 0;if(!r->present_pending)return 1;
+    int timing = getenv("SATURN_VK_TIMING") != NULL;
+    uint64_t t0 = timing ? SDL_GetPerformanceCounter() : 0;
+#ifdef _WIN32
+    if (r->use_dxgi) {
+        VkResult fr = vkWaitForFences(r->device, 1, &r->fence, VK_TRUE, UINT64_MAX);
+        uint64_t t1 = timing ? SDL_GetPerformanceCounter() : 0;
+        r->present_pending = 0;
+        if (fr != VK_SUCCESS) {
+            set_error(error, error_size, "vkWaitForFences before DXGI present failed (%d)", (int)fr);
+            return 0;
+        }
+        uint32_t idx = r->present_index;
+        HRESULT hr = S_OK;
+        if (r->dxgi_swapchain && idx < DXGI_SHARED_SLOTS && r->dxgi_tex[idx]) {
+            ID3D11Texture2D *bb = NULL;
+            hr = IDXGISwapChain1_GetBuffer(r->dxgi_swapchain, 0, &kIID_ID3D11Texture2D, (void **)&bb);
+            if (SUCCEEDED(hr) && bb) {
+                ID3D11DeviceContext_CopyResource(r->d3d_ctx, (ID3D11Resource *)bb,
+                                                 (ID3D11Resource *)r->dxgi_tex[idx]);
+                ID3D11Texture2D_Release(bb);
+                if (r->dxgi_query[idx]) {
+                    ID3D11DeviceContext_End(r->d3d_ctx, (ID3D11Asynchronous *)r->dxgi_query[idx]);
+                    r->dxgi_query_pending[idx] = 1;
+                }
+                hr = IDXGISwapChain1_Present(r->dxgi_swapchain, 0,
+                                             r->dxgi_allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0u);
+            }
+        }
+        if (timing) {
+            uint64_t t2 = SDL_GetPerformanceCounter();
+            double f = (double)SDL_GetPerformanceFrequency() / 1000.0;
+            if ((double)(t2 - t0) / f > 15.0)
+                fprintf(stderr, "[dxgi-present-slow] tot=%.2fms fence=%.2f d3d=%.2f hr=0x%08lX\n",
+                        (double)(t2 - t0) / f, (double)(t1 - t0) / f, (double)(t2 - t1) / f,
+                        (unsigned long)hr);
+        }
+        return 1;
+    }
+#endif
     VkPresentInfoKHR pi={VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};pi.waitSemaphoreCount=1;pi.pWaitSemaphores=&r->present_ready[r->present_index];pi.swapchainCount=1;pi.pSwapchains=&r->swapchain;pi.pImageIndices=&r->present_index;
     VkResult pr=vkQueuePresentKHR(r->queue,&pi);r->present_pending=0;
+    if (timing) {
+        uint64_t t1 = SDL_GetPerformanceCounter();
+        double f = (double)SDL_GetPerformanceFrequency() / 1000.0;
+        if ((double)(t1 - t0) / f > 15.0)
+            fprintf(stderr, "[vk-present-slow] qpresent=%.2fms pr=%d\n",
+                    (double)(t1 - t0) / f, (int)pr);
+    }
     if(pr==VK_SUCCESS||pr==VK_SUBOPTIMAL_KHR||pr==VK_ERROR_OUT_OF_DATE_KHR)return 1;
     set_error(error,error_size,"vkQueuePresentKHR failed (%d)",(int)pr);return 0;
 }
@@ -945,12 +1561,26 @@ int saturn_vk_replay_geometry(saturn_vk_renderer *r,saturn *s,
     return saturn_vk_render(r,s,w,h,error,error_size);
 }
 const char *saturn_vk_device_name(const saturn_vk_renderer *r){return r?r->device_name:"";}
+int saturn_vk_is_integrated(const saturn_vk_renderer *r){return r && r->device_type == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU;}
+int saturn_vk_uses_dxgi(const saturn_vk_renderer *r){
+#ifdef _WIN32
+    return r && r->use_dxgi;
+#else
+    (void)r; return 0;
+#endif
+}
+
+saturn_vk_renderer *saturn_vk_create(SDL_Window *window, saturn *s,
+                                     char *error, size_t error_size)
+{
+    return saturn_vk_create_with_gpu(window, s, 0, error, error_size);
+}
 
 static int readback_image(saturn_vk_renderer *r,VkImage source, uint32_t *pixels, int width, int height,
                        char *error, size_t error_size)
 {
     vkbuf readback = {0};
-    if (!r || !source || !pixels || width < 1 || width > 2816 || height < 1 || height > 2048) return 0;
+    if (!r || !source || !pixels || width < 1 || width > 4096 || height < 1 || height > 2160) return 0;
     if (!saturn_vk_present(r,error,error_size)) return 0;
     VK_CHECK(vkWaitForFences(r->device,1,&r->fence,VK_TRUE,UINT64_MAX));
     if (!make_buffer(r,&readback,(VkDeviceSize)width*height*4,error,error_size)) return 0;
@@ -991,6 +1621,63 @@ int saturn_vk_readback_presented(saturn_vk_renderer *r,uint32_t *pixels,int widt
     if(!r||width!=r->presented_width||height!=r->presented_height){set_error(error,size,"Presented image dimensions do not match");return 0;}
     return readback_image(r,r->presented_output,pixels,width,height,error,size);
 }
+int saturn_vk_readback_display(saturn_vk_renderer *r,uint32_t *pixels,int *width,int *height,int max_width,int max_height,char *error,size_t size) {
+    if(!r||!pixels||!width||!height)return 0;
+    VkImage src=display_post_active(r)&&r->present_output?r->present_output:r->presented_output;
+    int w=display_post_active(r)&&r->present_output?r->present_width:r->presented_width;
+    int h=display_post_active(r)&&r->present_output?r->present_height:r->presented_height;
+    if(!src||w<1||h<1||w>max_width||h>max_height){set_error(error,size,"Display image out of readback bounds (%dx%d)",w,h);return 0;}
+    *width=w;*height=h;
+    return readback_image(r,src,pixels,w,h,error,size);
+}
+
+int saturn_vk_sync_to_cpu(saturn_vk_renderer *r, saturn *s, char *error, size_t error_size)
+{
+    if (!r || !r->device || !s) return 0;
+    if (r->present_pending && !saturn_vk_present(r, error, error_size)) return 0;
+    VK_CHECK(vkWaitForFences(r->device, 1, &r->fence, VK_TRUE, UINT64_MAX));
+    const uint32_t *gf = (const uint32_t *)r->fb.map;
+    const uint32_t *gm = (const uint32_t *)r->mesh.map;
+    for (uint32_t b = 0; b < 2; b++) {
+        for (uint32_t i = 0; i < FB_PIXELS; i++) {
+            uint32_t fv = gf[b * FB_PIXELS + i];
+            uint32_t mv = gm[b * FB_PIXELS + i];
+            uint32_t o = i * 2u;
+            s->vdp1_fb[b][o]     = (uint8_t)((fv >> 8) & 0xFFu);
+            s->vdp1_fb[b][o + 1] = (uint8_t)(fv & 0xFFu);
+            s->vdp1_meshfb[b][o]     = (uint8_t)((mv >> 8) & 0xFFu);
+            s->vdp1_meshfb[b][o + 1] = (uint8_t)(mv & 0xFFu);
+        }
+    }
+    return 1;
+fail:
+    return 0;
+}
+
+int saturn_vk_sync_from_cpu(saturn_vk_renderer *r, const saturn *s, char *error, size_t error_size)
+{
+    if (!r || !r->device || !s) return 0;
+    if (r->present_pending && !saturn_vk_present(r, error, error_size)) return 0;
+    VK_CHECK(vkWaitForFences(r->device, 1, &r->fence, VK_TRUE, UINT64_MAX));
+    r->pending_count = 0;
+    upload_cpu_framebuffers(r, s);
+    r->history_valid = 0;
+    r->history_count = 0;
+    r->blend_count = 0;
+    r->matched = 0;
+    r->picture_count = 0;
+    r->picture_vram_pending = 0;
+    r->rotation_valid = 0;
+    r->rotation_pair = 0;
+    r->rotation_upload_pending = 0;
+    r->geometry_count[0] = r->geometry_count[1] = 0;
+    r->geometry_material_valid[0] = r->geometry_material_valid[1] = 0;
+    r->quality_ready = 0;
+    r->resolved_ready = 0;
+    return 1;
+fail:
+    return 0;
+}
 
 void saturn_vk_destroy(saturn_vk_renderer *r)
 {
@@ -999,6 +1686,7 @@ void saturn_vk_destroy(saturn_vk_renderer *r)
     free_buffer(r,&r->quality_fb);free_buffer(r,&r->quality_mesh);
     quality_free_image(r,r->quality_output,r->quality_view,r->quality_memory);
     quality_free_image(r,r->quality_resolved,r->resolved_view,r->resolved_memory);
+    quality_free_image(r,r->present_output,r->present_view,r->present_memory);
     if(r->post_pipeline)vkDestroyPipeline(r->device,r->post_pipeline,NULL);
     if(r->post_layout)vkDestroyPipelineLayout(r->device,r->post_layout,NULL);
     if(r->post_desc_pool)vkDestroyDescriptorPool(r->device,r->post_desc_pool,NULL);
@@ -1009,6 +1697,9 @@ void saturn_vk_destroy(saturn_vk_renderer *r)
     free_interpolation_resources(r);
     free_buffer(r,&r->tile_refs);free_buffer(r,&r->tile_headers);free_buffer(r,&r->mesh);free_buffer(r,&r->fb);free_buffer(r,&r->ops);free_buffer(r,&r->params);free_buffer(r,&r->cram);free_buffer(r,&r->v2ram);free_buffer(r,&r->v1ram);
     if(r->fence)vkDestroyFence(r->device,r->fence,NULL);if(r->acquired)vkDestroySemaphore(r->device,r->acquired,NULL);if(r->command_pool)vkDestroyCommandPool(r->device,r->command_pool,NULL);
+#ifdef _WIN32
+    if(r->use_dxgi||r->dxgi_dll||r->d3d11_dll)dxgi_shutdown(r);
+#endif
     if(r->device){destroy_swapchain(r);vkDestroyDevice(r->device,NULL);}if(r->surface)vkDestroySurfaceKHR(r->instance,r->surface,NULL);if(r->instance)vkDestroyInstance(r->instance,NULL);
     free(r->geometry_vram[0]);free(r->geometry_vram[1]);
     free(r->geometry[0]);free(r->geometry[1]);free(r->pending);free(r);

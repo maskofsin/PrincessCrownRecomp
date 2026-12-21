@@ -7,8 +7,24 @@
  * implementing all of VDP2 speculatively.
  */
 #include "saturn.h"
+#include "sh2_aot.h"
 #include "sh2_cache.h"
+uint32_t g_vdp2_vram_dirty_mask = 0xFFFFFFFFu;
+uint64_t g_vdp2_dirty_4k[2]     = { ~0ULL, ~0ULL };
+uint64_t g_vdp2_bg_dirty_4k[2]  = { ~0ULL, ~0ULL };
+#if defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>
+static inline uint64_t saturn_rdtsc(void) { return __rdtsc(); }
+#elif defined(__3DS__)
+#include <3ds/svc.h>
+int      g_saturn_3ds_prof     = 0;    /* OFF by default: avoids ~8000 SVC kernel traps/field */
+int      g_saturn_3ds_snd_mode = 1;    /* default: 22kHz No-DSP for ARM11 speed */
+uint32_t g_saturn_3ds_slice    = 256u; /* 256-cycle active interleave (verified exact on Princess Crown) */
+uint64_t g_saturn_3ds_prof_cdb = 0;    /* CDB/SDMC ticks separated from prof_other */
+static inline uint64_t saturn_rdtsc(void) { return svcGetSystemTick(); }
+#else
+static inline uint64_t saturn_rdtsc(void) { return 0; }
+#endif
 #include "../../external/sh2-recomp-core/common/sh2_isa.h"
 #include <stdio.h>
 #include <string.h>
@@ -81,8 +97,11 @@ static uint8_t *ram_ptr(saturn *s, uint32_t a, uint32_t size)
         return (o + size <= VDP1_VRAM_SZ) ? &s->vdp1_vram[o] : NULL;
     }
     if (a >= 0x05C80000u && a < 0x05D00000u) {               /* VDP1 FB      */
+#ifdef __3DS__
+        if (__builtin_expect(g_vdp1_3ds_async_busy, 0)) vdp1_3ds_async_wait(s);
+#endif
         uint32_t o = (a - 0x05C80000u) & (VDP1_FB_SZ - 1);
-        return (o + size <= VDP1_FB_SZ) ? &s->vdp1_fb[s->fb_draw][o] : NULL;
+        return (o + size <= VDP1_FB_SZ) ? &VDP1_FB_PTR(s, s->fb_draw)[o] : NULL;
     }
     if (a >= 0x05E00000u && a < 0x05F00000u) {               /* VDP2 VRAM    */
         uint32_t o = (a - 0x05E00000u) & (VDP2_VRAM_SZ - 1);
@@ -93,6 +112,57 @@ static uint8_t *ram_ptr(saturn *s, uint32_t a, uint32_t size)
         return (o + size <= CRAM_SIZE) ? &s->cram[o] : NULL;
     }
     return NULL;
+}
+
+static int dma_try_memcpy(saturn *s, uint32_t src, uint32_t dst,
+                          uint32_t bytes, uint32_t align)
+{
+    if (bytes < 16u) return 0;
+    if (s->prot_hi || s->wrange_hi || s->wwatch_addr || s->rrange_hi) return 0;
+    if ((src >> 29) >= 2u || (dst >> 29) >= 2u) return 0;
+    uint32_t sb = src & 0x07FFFFFFu;
+    uint32_t db = dst & 0x07FFFFFFu;
+    if ((sb & (align - 1u)) != 0u || (db & (align - 1u)) != 0u || (bytes & (align - 1u)) != 0u)
+        return 0;
+    if (db < 0x00100000u) return 0;
+    if (db >= 0x00180000u && db < 0x00200000u) return 0;
+    if (db >= 0x05C80000u && db < 0x05D00000u) return 0;
+    uint8_t *sp = ram_ptr(s, sb, bytes);
+    uint8_t *dp = ram_ptr(s, db, bytes);
+    if (!sp || !dp) return 0;
+    if (sb >= 0x05A00000u && sb < 0x05C00000u) sound_sync(s);
+    if (db >= 0x05A00000u && db < 0x05C00000u) {
+        sound_sync(s);
+        m68k_notify_ext(&s->sound_cpu);
+    }
+    memmove(dp, sp, bytes);
+    if (db >= 0x06000000u) {
+        uint32_t o  = (db - 0x06000000u) & (WRAM_H_SIZE - 1u);
+        uint32_t c0 = o >> SH2_AOT_CHUNK_SHIFT;
+        uint32_t c1 = (o + bytes - 1u) >> SH2_AOT_CHUNK_SHIFT;
+        memset(s->aot_wram_h_state + c0, 0, (size_t)(c1 - c0 + 1u));
+    } else if (db >= 0x00200000u && db < 0x00300000u) {
+        uint32_t o  = (db - 0x00200000u) & (WRAM_L_SIZE - 1u);
+        uint32_t c0 = o >> SH2_AOT_CHUNK_SHIFT;
+        uint32_t c1 = (o + bytes - 1u) >> SH2_AOT_CHUNK_SHIFT;
+        memset(s->aot_wram_l_state + c0, 0, (size_t)(c1 - c0 + 1u));
+    } else if (db >= 0x05C00000u && db < 0x05C80000u) {
+        uint32_t o  = db - 0x05C00000u;
+        uint32_t p0 = o >> 12;
+        uint32_t p1 = (o + bytes - 1u) >> 12;
+        for (uint32_t p = p0; p <= p1 && p < 128u; p++)
+            vdp1_mark_vram_dirty_4k(p << 12);
+    } else if (db >= 0x05E00000u && db < 0x05F00000u) {
+        uint32_t o  = (db - 0x05E00000u) & (VDP2_VRAM_SZ - 1u);
+        uint32_t p0 = o >> 12;
+        uint32_t p1 = (o + bytes - 1u) >> 12;
+        s->vdp2_vram_epoch++;
+        for (uint32_t p = p0; p <= p1 && p < 128u; p++)
+            vdp2_mark_dirty_4k(p << 12);
+    } else if (db >= 0x05F00000u && db < 0x05F80000u) {
+        s->cram_epoch++;
+    }
+    return 1;
 }
 
 /* VDP1's framebuffers are also ordinary SH-2/SCU bus targets. Vulkan keeps
@@ -114,6 +184,7 @@ static void vdp1_fb_bus_write(saturn *s, uint32_t a,
     mesh = s->vdp1_meshfb[s->fb_draw];
     memset(mesh + first, 0, end - first);
     vdp1_gpu_fb_write(s, (unsigned)s->fb_draw, off, size, value);
+    if (++g_vdp1_disp_epoch == 0u) g_vdp1_disp_epoch = 1u;
 }
 
 /* --------------------------------------------------------- CD/CS2 decode --
@@ -535,18 +606,24 @@ static void dmac_run(saturn *s, int ch)
     }
 
     s->dma_bus_depth++;
-    for (uint32_t i = 0; i < iters; i++) {
-        switch (unit) {
-        case 1:  bus_w8 (s, dar, bus_r8 (s, sar)); break;
-        case 2:  bus_w16(s, dar, bus_r16(s, sar)); break;
-        case 4:  bus_w32(s, dar, bus_r32(s, sar)); break;
-        default:
-            for (int k = 0; k < 16; k += 4)
-                bus_w32(s, dar + (uint32_t)k, bus_r32(s, sar + (uint32_t)k));
-            break;
+    if (sm == 1 && dm == 1 && iters > 0 && (uint64_t)iters * unit <= 0x100000u &&
+        dma_try_memcpy(s, sar, dar, iters * unit, (unit == 16u) ? 4u : unit)) {
+        sar += iters * unit;
+        dar += iters * unit;
+    } else {
+        for (uint32_t i = 0; i < iters; i++) {
+            switch (unit) {
+            case 1:  bus_w8 (s, dar, bus_r8 (s, sar)); break;
+            case 2:  bus_w16(s, dar, bus_r16(s, sar)); break;
+            case 4:  bus_w32(s, dar, bus_r32(s, sar)); break;
+            default:
+                for (int k = 0; k < 16; k += 4)
+                    bus_w32(s, dar + (uint32_t)k, bus_r32(s, sar + (uint32_t)k));
+                break;
+            }
+            if (sm == 1) sar += unit; else if (sm == 2) sar -= unit;
+            if (dm == 1) dar += unit; else if (dm == 2) dar -= unit;
         }
-        if (sm == 1) sar += unit; else if (sm == 2) sar -= unit;
-        if (dm == 1) dar += unit; else if (dm == 2) dar -= unit;
     }
     s->dma_bus_depth--;
 
@@ -817,6 +894,7 @@ static void sound_bus_access(saturn *s,int write)
     if(s->cpu_bus_active && !s->dma_bus_depth && s->cur)
         s->cur->cycles += write ? 1u : 39u;
     sound_sync(s);
+    if (write) m68k_notify_ext(&s->sound_cpu);
 }
 
 uint8_t bus_r8(saturn *s, uint32_t a)
@@ -1099,11 +1177,24 @@ void bus_w8(saturn *s, uint32_t a, uint8_t v)
         }
     }
     if (b < 0x00100000u) return;                             /* ROM is ROM */
+#ifdef __3DS__
+    if (__builtin_expect(b >= 0x05C80000u && b < 0x05D00000u, 0))
+        vdp1_3ds_ensure_writable(s->fb_draw & 1);
+#endif
     p = ram_ptr(s, b, 1);
     if (p) {
         *p = v;
+        if (b >= 0x06000000u)
+            sh2_aot_invalidate_wram_h(s, (b - 0x06000000u) & (WRAM_H_SIZE - 1u), 1u);
+        else if (b >= 0x00200000u && b < 0x00300000u)
+            sh2_aot_invalidate_wram_l(s, (b - 0x00200000u) & (WRAM_L_SIZE - 1u), 1u);
         vdp1_fb_bus_write(s, b, 1u, v);
-        if (b >= 0x05E00000u && b < 0x05F00000u) s->vdp2_vram_epoch++;
+        if (b >= 0x00180000u && b < 0x00200000u) s->bup_dirty = 1;
+        if (b >= 0x05C00000u && b < 0x05C80000u) vdp1_mark_vram_dirty_4k(b - 0x05C00000u);
+        if (b >= 0x05E00000u && b < 0x05F00000u) {
+            s->vdp2_vram_epoch++;
+            vdp2_mark_dirty_4k(b - 0x05E00000u);
+        }
         if (b >= 0x05F00000u && b < 0x05F80000u) s->cram_epoch++;
         return;
     }
@@ -1205,11 +1296,24 @@ void bus_w16(saturn *s, uint32_t a, uint16_t v)
         s->wwatch_last_cy = s->master.cycles;   /* last writer wins */
     }
     if (b < 0x00100000u) return;
+#ifdef __3DS__
+    if (__builtin_expect(b >= 0x05C80000u && b < 0x05D00000u, 0))
+        vdp1_3ds_ensure_writable(s->fb_draw & 1);
+#endif
     p = ram_ptr(s, b, 2);
     if (p) {
         p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v;
+        if (b >= 0x06000000u)
+            sh2_aot_invalidate_wram_h(s, (b - 0x06000000u) & (WRAM_H_SIZE - 1u), 2u);
+        else if (b >= 0x00200000u && b < 0x00300000u)
+            sh2_aot_invalidate_wram_l(s, (b - 0x00200000u) & (WRAM_L_SIZE - 1u), 2u);
         vdp1_fb_bus_write(s, b, 2u, v);
-        if (b >= 0x05E00000u && b < 0x05F00000u) s->vdp2_vram_epoch++;
+        if (b >= 0x00180000u && b < 0x00200000u) s->bup_dirty = 1;
+        if (b >= 0x05C00000u && b < 0x05C80000u) vdp1_mark_vram_dirty_4k(b - 0x05C00000u);
+        if (b >= 0x05E00000u && b < 0x05F00000u) {
+            s->vdp2_vram_epoch++;
+            vdp2_mark_dirty_4k(b - 0x05E00000u);
+        }
         if (b >= 0x05F00000u && b < 0x05F80000u) s->cram_epoch++;
         return;
     }
@@ -1302,12 +1406,25 @@ void bus_w32(saturn *s, uint32_t a, uint32_t v)
         s->wwatch_last_cy = s->master.cycles;   /* last writer wins */
     }
     if (b < 0x00100000u) return;
+#ifdef __3DS__
+    if (__builtin_expect(b >= 0x05C80000u && b < 0x05D00000u, 0))
+        vdp1_3ds_ensure_writable(s->fb_draw & 1);
+#endif
     p = ram_ptr(s, b, 4);
     if (p) {
         p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16);
         p[2] = (uint8_t)(v >> 8);  p[3] = (uint8_t)v;
+        if (b >= 0x06000000u)
+            sh2_aot_invalidate_wram_h(s, (b - 0x06000000u) & (WRAM_H_SIZE - 1u), 4u);
+        else if (b >= 0x00200000u && b < 0x00300000u)
+            sh2_aot_invalidate_wram_l(s, (b - 0x00200000u) & (WRAM_L_SIZE - 1u), 4u);
         vdp1_fb_bus_write(s, b, 4u, v);
-        if (b >= 0x05E00000u && b < 0x05F00000u) s->vdp2_vram_epoch++;
+        if (b >= 0x00180000u && b < 0x00200000u) s->bup_dirty = 1;
+        if (b >= 0x05C00000u && b < 0x05C80000u) vdp1_mark_vram_dirty_4k(b - 0x05C00000u);
+        if (b >= 0x05E00000u && b < 0x05F00000u) {
+            s->vdp2_vram_epoch++;
+            vdp2_mark_dirty_4k(b - 0x05E00000u);
+        }
         if (b >= 0x05F00000u && b < 0x05F80000u) s->cram_epoch++;
         return;
     }
@@ -1318,9 +1435,11 @@ void bus_w32(saturn *s, uint32_t a, uint32_t v)
             scu_dsp_write_reg(s, b & 0xFCu, v);
             return;
         }
+#ifndef __3DS__
         if (o == (0xA0 >> 2) && getenv("SATURN_IMSDBG"))
             printf("[ims] %08X from PC %08X cy=%llu%s", v, s->cur ? s->cur->pc : 0,
                    (unsigned long long)(s->master.cycles), "\n");
+#endif
         s->scu_reg[o] = v;
         /* Timer registers (Ymir scu.cpp WriteReg 0x90/0x94/0x98).
          *   T0C  bits 0-9  = timer 0 compare value
@@ -1472,10 +1591,15 @@ static const struct { uint8_t vector; uint8_t level; } scu_irq_ext[16] = {
  * path and a getenv per frame is pure waste. */
 static int snd_disabled(saturn *s)
 {
+#ifdef __3DS__
+    (void)s;
+    return g_saturn_3ds_snd_mode == 2;
+#else
     static int v = -1;
     (void)s;
     if (v < 0) v = getenv("SATURN_NOSOUND") != NULL;
     return v;
+#endif
 }
 
 /* Timer 0 counter reset at V-Blank OUT, then a compare check (Ymir
@@ -1565,18 +1689,6 @@ static void frt_update_pend(sh2 *c)
     c->frt_pend = g_frt_irq && (int)(((t & f) & 0x8Eu) != 0);
 }
 
-/* TCR bits 1-0 select the count clock: phi/8, phi/32, phi/128, or the external
- * FTI pin, in which case the counter only moves on capture edges. */
-static uint32_t frt_div(const sh2 *c)
-{
-    switch (c->onchip[OC(0xFE16u)] & 3u) {
-    case 0:  return 8u;
-    case 1:  return 32u;
-    case 2:  return 128u;
-    default: return 0u;                  /* external clock: no free running */
-    }
-}
-
 /* OCRA and OCRB share one address pair; TOCR bit 4 (OCRS) selects which one
  * writes land on. Both are kept in the bank, at FE14 and FE1A. */
 static uint16_t frt_ocr(const sh2 *c, int b)
@@ -1597,17 +1709,20 @@ static int frt_disabled(void)
 
 void frt_advance(sh2 *c, uint32_t cycles)
 {
-    uint32_t div = frt_disabled() ? 0u : frt_div(c);
+#ifndef __3DS__
+    if (frt_disabled()) return;
+#endif
+    unsigned clk_sel = c->onchip[OC(0xFE16u)] & 3u;
+    if (clk_sel == 3u) return; /* external clock: no free running */
+    unsigned shift = 3u + (clk_sel << 1); /* 0->3 (/8), 1->5 (/32), 2->7 (/128) */
     uint32_t ticks;
     uint8_t *fc;
     uint16_t ocra, ocrb;
 
-    if (!div) return;
-
     c->frt_pre += cycles;
-    ticks = c->frt_pre / div;
+    ticks = c->frt_pre >> shift;
     if (!ticks) return;
-    c->frt_pre -= ticks * div;
+    c->frt_pre &= (1u << shift) - 1u;
 
     fc   = &c->onchip[OC(0xFE11u)];
     ocra = frt_ocr(c, 0);
@@ -1661,6 +1776,7 @@ void frt_capture(sh2 *c)
     c->onchip[OC(0xFE19u)] = (uint8_t)c->frc;
     *fc |= FTCSR_ICF;
     frt_update_pend(c);
+#ifndef __3DS__
     if (getenv("SATURN_FRTCAP"))
         fprintf(stderr,
                 "[frtcap] target=%s caller=%s pc=%08X pr=%08X old=%02X new=%02X "
@@ -1671,6 +1787,7 @@ void frt_capture(sh2 *c)
                 old, *fc,
                 (unsigned long long)(c->sys ? c->sys->clk : c->cycles),
                 (unsigned long long)g_capture_count[c->is_slave ? 1 : 0]);
+#endif
     /* With the external count clock selected, FTI is also the count input. */
     if ((c->onchip[OC(0xFE16u)] & 3u) == 3u) c->frc = (uint16_t)(c->frc + 1u);
 }
@@ -1687,6 +1804,7 @@ void frt_write8(sh2 *c, uint32_t off, uint8_t v)
          * (bit 7) with no handler installed is an interrupt storm waiting to
          * happen, so it matters whether the GAME asked for it or we invented
          * it. */
+#ifndef __3DS__
         if (getenv("SATURN_TIERLOG") && ((v ^ c->onchip[o]) & 0x8Eu)) {
             static int n;
             if (n++ < 20)
@@ -1694,6 +1812,7 @@ void frt_write8(sh2 *c, uint32_t off, uint8_t v)
                         c->is_slave ? "slave" : "master", c->onchip[o], v,
                         c->pc, c->pr, (unsigned long long)c->cycles);
         }
+#endif
         c->onchip[o] = v;
         frt_update_pend(c);
         return;
@@ -1704,6 +1823,7 @@ void frt_write8(sh2 *c, uint32_t off, uint8_t v)
         {
             uint8_t old = c->onchip[o];
             c->onchip[o] = (uint8_t)((old & v & 0x8Eu) | (v & FTCSR_CCLRA));
+#ifndef __3DS__
             if (getenv("SATURN_FRTCAP") && old != c->onchip[o])
                 fprintf(stderr,
                         "[frtclear] core=%s pc=%08X pr=%08X write=%02X old=%02X "
@@ -1711,6 +1831,7 @@ void frt_write8(sh2 *c, uint32_t off, uint8_t v)
                         c->is_slave ? "slave" : "master", c->pc, c->pr, v,
                         old, c->onchip[o],
                         (unsigned long long)(c->sys ? c->sys->clk : c->cycles));
+#endif
         }
         frt_update_pend(c);
         return;
@@ -1727,12 +1848,14 @@ void frt_write8(sh2 *c, uint32_t off, uint8_t v)
         c->onchip[o] = v;
         return;
     case 0xFE92u: /* CCR: cache enable/mode and write-one cache purge. */
+#ifndef __3DS__
         if (getenv("SATURN_CACHELOG"))
             fprintf(stderr,
                     "[cache-ccr] %s %02X -> %02X pc=%08X pr=%08X clk=%llu\n",
                     c->is_slave ? "slave" : "master", c->onchip[o], v,
                     c->pc, c->pr,
                     (unsigned long long)(c->sys ? c->sys->clk : c->cycles));
+#endif
         if (v & 0x10u) cache_purge_all(c);
         /* CP self-clears; bit 5 is reserved and reads zero. */
         c->onchip[o] = (uint8_t)(v & 0xCFu);
@@ -1907,6 +2030,18 @@ static void slave_halt_report(saturn *s)
 
 /* The slave SH-2. SMPC SSHON brings it out of reset; the master registers its
  * entry/stack pair at 0x06000250/54. */
+/* Fast O(1) Slave SH-2 FTCSR poll skip: recognizes the Sega SGL/Princess Crown
+ * 3-insn pattern `MOV.B @Rn, R0; TST #imm, R0; BT -4` where Rn == 0xFFFFFE11
+ * (FTCSR). While FTCSR is unchanged and no FRT/DMAC IRQ is pending, skips
+ * entering sh2_run -> sh2_aot_try_run -> aot_r8_slow 1,500x/field! */
+static struct {
+    saturn  *s;
+    uint32_t pc;
+    unsigned rn;
+    uint8_t  mask;
+    uint8_t  ftcsr;
+} g_slave_ftcsr_idle;
+
 static void run_slave(saturn *s, uint64_t budget)
 {
     if (!s->slave_enabled || (s->hle_active && !s->slave_entry)) return;
@@ -1928,11 +2063,52 @@ static void run_slave(saturn *s, uint64_t budget)
         }
         sh2_reset(&s->slave, s, 1, entry, sp);
         s->slave_started = 1;
+        g_slave_ftcsr_idle.s = NULL;
     }
     if (!s->slave.halted) {
+        if (__builtin_expect(
+                g_slave_ftcsr_idle.s == s &&
+                s->slave.pc == g_slave_ftcsr_idle.pc &&
+                s->slave.r[g_slave_ftcsr_idle.rn] == 0xFFFFFE11u &&
+                s->slave.onchip[OC(0xFE11u)] == g_slave_ftcsr_idle.ftcsr &&
+                !s->slave.frt_pend && !s->slave.sleeping &&
+                !(s->slave.onchip[OC(0xFFB0u)] & 1u) &&
+                s->aot_wram_h_state[(g_slave_ftcsr_idle.pc & (WRAM_H_SIZE - 1u)) >> SH2_AOT_CHUNK_SHIFT] != 0u, 0)) {
+            s->slave.run_target += budget;
+            if (s->slave.run_target > s->slave.cycles) {
+                uint32_t rem = (uint32_t)(s->slave.run_target - s->slave.cycles);
+                uint32_t reps = (rem + 4u) / 5u;
+                s->slave.cycles += (uint64_t)reps * 5u;
+                s->aot_retired  += (uint64_t)reps * 3u;
+            }
+            s->slave.idle_folded = 1u;
+            return;
+        }
         s->cur = &s->slave;
         sh2_run(&s->slave, budget);
         s->cur = &s->master;
+        if (s->slave.idle_folded && !s->slave.halted && !s->slave.sleeping &&
+            (s->slave.pc & 0xC6000001u) == 0x06000000u) {
+            uint32_t off = s->slave.pc & (WRAM_H_SIZE - 1u);
+            if (off + 6u <= WRAM_H_SIZE) {
+                uint16_t op0 = (uint16_t)((s->wram_h[off]     << 8) | s->wram_h[off + 1u]);
+                uint16_t op1 = (uint16_t)((s->wram_h[off + 2u] << 8) | s->wram_h[off + 3u]);
+                uint16_t op2 = (uint16_t)((s->wram_h[off + 4u] << 8) | s->wram_h[off + 5u]);
+                /* MOV.B @Rn,R0 (0x60n0); TST #imm,R0 (0xC8mm); BT -4 (0x89FC) */
+                if ((op0 & 0xFF0Fu) == 0x6000u && (op1 & 0xFF00u) == 0xC800u && op2 == 0x89FCu) {
+                    unsigned rn = (op0 >> 4) & 0xFu;
+                    uint8_t mask = (uint8_t)(op1 & 0xFFu);
+                    uint8_t fc = s->slave.onchip[OC(0xFE11u)];
+                    if (s->slave.r[rn] == 0xFFFFFE11u && (fc & mask) == 0u) {
+                        g_slave_ftcsr_idle.s     = s;
+                        g_slave_ftcsr_idle.pc    = s->slave.pc;
+                        g_slave_ftcsr_idle.rn    = rn;
+                        g_slave_ftcsr_idle.mask  = mask;
+                        g_slave_ftcsr_idle.ftcsr = fc;
+                    }
+                }
+            }
+        }
         if (s->slave.halted) slave_halt_report(s);
     } else if (s->slave.cycles == 0) {
         /* Died on its first instruction: the master had not finished storing
@@ -1948,8 +2124,12 @@ static void run_slave(saturn *s, uint64_t budget)
 static int prof_on = -1;
 static int profiling(void)
 {
+#ifdef __3DS__
+    return g_saturn_3ds_prof;
+#else
     if (prof_on < 0) prof_on = getenv("SATURN_PROF") != NULL;
     return prof_on;
+#endif
 }
 
 /* VDP1 samples the erase/swap request at the field-change point in the left
@@ -1959,7 +2139,7 @@ static int profiling(void)
  * old value and skips the short manual swap which starts the IPL shard list. */
 static void vdp1_field_change(saturn *s)
 {
-    uint64_t tv = profiling() ? __rdtsc() : 0;
+    uint64_t tv = profiling() ? saturn_rdtsc() : 0;
     int erase = 0, swap = 0;
 
     /* Ymir vdp.cpp BeginHPhaseLeftBorder and the VDP1 timing notes make one
@@ -1996,6 +2176,21 @@ static void vdp1_field_change(saturn *s)
      * scanline-by-scanline.  It still uses the erase parameters latched by the
      * preceding swap and targets the current display framebuffer, matching
      * Ymir's VDP1DoEraseFramebuffer path. */
+#ifdef __3DS__
+    {
+        int do_erase = (s->vdp1_vblank_erase || s->vdp1_erase_pending) ? 1 : 0;
+        int do_draw  = (swap && (s->vdp1_reg[2] & 2u)) ? 1 : 0;
+        if (do_erase || do_draw) {
+            if (vdp1_3ds_try_kick_field_change(s, do_erase, swap, do_draw)) {
+                s->vdp1_vblank_erase = 0;
+                s->vdp1_erase_pending = erase ? 1 : 0;
+                s->vdp1_show_interp = swap ? 1 : 0;
+                if (profiling()) s->prof_video += saturn_rdtsc() - tv;
+                return;
+            }
+        }
+    }
+#endif
     if (s->vdp1_vblank_erase) {
         s->vdp1_vblank_erase = 0;
         vdp1_erase(s);
@@ -2014,13 +2209,17 @@ static void vdp1_field_change(saturn *s)
     if (erase) s->vdp1_erase_pending = 1;
     if (swap && (s->vdp1_reg[2] & 2u)) vdp1_begin_frame(s);
 
-    if (profiling()) s->prof_video += __rdtsc() - tv;
+    if (profiling()) s->prof_video += saturn_rdtsc() - tv;
 }
 
 uint64_t saturn_run_line(saturn *s)
 {
     static uint32_t quantum_cached;
     uint32_t quantum;
+#ifdef __3DS__
+    (void)quantum_cached;
+    quantum = g_saturn_3ds_slice ? g_saturn_3ds_slice : 512u;
+#else
     if (!quantum_cached) {
         const char *e = getenv("SATURN_SLICE");
         /* 128, not 512. The optimisation pass raised this to 512 claiming the
@@ -2033,6 +2232,7 @@ uint64_t saturn_run_line(saturn *s)
         if (!quantum_cached) quantum_cached = 128u;
     }
     quantum = quantum_cached;
+#endif
     uint64_t done = 0;
     uint32_t pos  = 0;
     int      hb   = 0;
@@ -2053,13 +2253,15 @@ uint64_t saturn_run_line(saturn *s)
         if (s->line == 0 && !field_change && pos < 128u && pos + n > 128u)
             n = 128u - pos;
 
+        s->master.idle_folded = 0;
+        s->slave.idle_folded  = 0;
         if (profiling()) {
-            uint64_t t0 = __rdtsc(), t1, t2;
+            uint64_t t0 = saturn_rdtsc(), t1, t2;
             s->cur = &s->master;
             if (!s->master.halted) done += sh2_run(&s->master, n);
-            t1 = __rdtsc();
+            t1 = saturn_rdtsc();
             run_slave(s, n);
-            t2 = __rdtsc();
+            t2 = saturn_rdtsc();
             s->prof_master += t1 - t0;
             s->prof_slave  += t2 - t1;
         } else {
@@ -2070,16 +2272,20 @@ uint64_t saturn_run_line(saturn *s)
 
         pos    += n;
         s->clk += n;
-        smpc_tick(s);
+        if (__builtin_expect(s->pending_smpc_cmd || s->pending_ckchg, 0))
+            smpc_tick(s);
         frt_advance(&s->master, n);
         if (s->slave_started) frt_advance(&s->slave, n);
-        scu_dsp_tick(s, n);
-        if (profiling()) {
-            uint64_t tv1 = __rdtsc();
-            vdp1_tick(s, n);
-            s->prof_vdp1 += __rdtsc() - tv1;
-        } else {
-            vdp1_tick(s, n);
+        if (__builtin_expect(s->scu_dsp.executing, 0))
+            scu_dsp_tick(s, n);
+        if (__builtin_expect(vdp1_is_active(s), 0)) {
+            if (profiling()) {
+                uint64_t tv1 = saturn_rdtsc();
+                vdp1_tick(s, n);
+                s->prof_vdp1 += saturn_rdtsc() - tv1;
+            } else {
+                vdp1_tick(s, n);
+            }
         }
         if (s->line == 0 && !field_change && pos >= 128u) {
             field_change = 1;
@@ -2092,11 +2298,86 @@ uint64_t saturn_run_line(saturn *s)
          * the PHASE is not, and the 68000/SH-2 handshakes interleave within a
          * line. Kept per-slice until the movie-stall bisect clears it. */
         if (profiling()) {
-            uint64_t ts = __rdtsc();
+#ifdef __3DS__
+            if (s->sound_deferred + n >= 16384u) {
+                uint64_t ts = saturn_rdtsc();
+                sound_run(s, n);
+                s->prof_other += saturn_rdtsc() - ts;
+            } else {
+                s->sound_deferred += n;
+            }
+#else
+            uint64_t ts = saturn_rdtsc();
             sound_run(s, n);
-            s->prof_other += __rdtsc() - ts;
+            s->prof_other += saturn_rdtsc() - ts;
+#endif
         } else {
+#ifdef __3DS__
+            s->sound_deferred += n;
+            if (__builtin_expect(s->sound_deferred >= 16384u, 0))
+                sound_run(s, 0u);
+#else
             sound_run(s, n);
+#endif
+        }
+
+        /* Idle scanline fast-forward: when BOTH SH-2s just folded a pure
+         * read-only spin-wait slice and no mid-line device event (VDP1, SMPC,
+         * SCU DSP, FRT compare/overflow, Sound-Request IRQ, pokes/padseq) can
+         * wake either CPU before the next scanline edge, advance directly to
+         * that edge while keeping exact 128-cycle interleave whenever active. */
+        if (s->master.idle_folded && !s->master.halted &&
+            (!s->slave_started || s->slave.sleeping || s->slave.halted || s->slave.idle_folded) &&
+            !s->pending_smpc_cmd && !s->pending_ckchg &&
+            !s->scu_dsp.executing && !vdp1_is_active(s) &&
+            !s->master.frt_pend && !s->slave.frt_pend &&
+            !(s->master.onchip[0x10] & 0x0Eu) &&
+            (!s->slave_started || !(s->slave.onchip[0x10] & 0x0Eu)) &&
+            !(s->scu_ipend & 0x3FFFu & ~s->scu_reg[0xA0 >> 2]) &&
+            (!(s->scu_ipend >> 16) || (s->scu_reg[0xA0 >> 2] & 0x10000u)) &&
+            ((s->scu_reg[0xA0 >> 2] & (1u << 6)) != 0 || !s->sound_on) &&
+            s->npoke == 0 && s->npadseq == 0) {
+            uint32_t next_edge = (!hb && pos < HBLANK_START) ? HBLANK_START : CYC_PER_LINE;
+            if (s->line == 0 && !field_change && pos < 128u && next_edge > 128u)
+                next_edge = 128u;
+            if (next_edge > pos) {
+                uint32_t jump = next_edge - pos;
+                s->master.run_target += jump;
+                if (s->master.cycles < s->master.run_target)
+                    s->master.cycles = s->master.run_target;
+                if (s->slave_started && !s->slave.halted) {
+                    s->slave.run_target += jump;
+                    if (!s->slave.sleeping && s->slave.cycles < s->slave.run_target)
+                        s->slave.cycles = s->slave.run_target;
+                }
+                pos    += jump;
+                s->clk += jump;
+                frt_advance(&s->master, jump);
+                if (s->slave_started) frt_advance(&s->slave, jump);
+                if (profiling()) {
+#ifdef __3DS__
+                    if (s->sound_deferred + jump >= 16384u) {
+                        uint64_t ts = saturn_rdtsc();
+                        sound_run(s, jump);
+                        s->prof_other += saturn_rdtsc() - ts;
+                    } else {
+                        s->sound_deferred += jump;
+                    }
+#else
+                    uint64_t ts = saturn_rdtsc();
+                    sound_run(s, jump);
+                    s->prof_other += saturn_rdtsc() - ts;
+#endif
+                } else {
+#ifdef __3DS__
+                    s->sound_deferred += jump;
+                    if (__builtin_expect(s->sound_deferred >= 16384u, 0))
+                        sound_run(s, 0u);
+#else
+                    sound_run(s, jump);
+#endif
+                }
+            }
         }
         if (!hb && pos >= HBLANK_START) {
             hb = 1;
@@ -2116,6 +2397,9 @@ uint64_t saturn_run_line(saturn *s)
         if (s->master.halted) break;
     }
     s->vdp2_reg[0x04 >> 1] &= (uint16_t)~0x0004u;
+#ifdef __3DS__
+    if (__builtin_expect(g_vdp1_3ds_async_done, 0)) vdp1_3ds_async_poll(s);
+#endif
     return done;
 }
 
@@ -2162,6 +2446,17 @@ uint64_t saturn_run_field(saturn *s)
             visible_started = 1;
             s->vblank_boundary_done = 1;
         } else if (!s->vblank_boundary_done && s->line == LINE_VBLANK) {
+#ifdef __3DS__
+            if (__builtin_expect(g_vdp1_3ds_async_busy, 0)) {
+                if (profiling()) {
+                    uint64_t tv1 = saturn_rdtsc();
+                    vdp1_3ds_async_wait(s);
+                    s->prof_vdp1 += saturn_rdtsc() - tv1;
+                } else {
+                    vdp1_3ds_async_wait(s);
+                }
+            }
+#endif
             s->vdp2_reg[0x04 >> 1] |= 0x0008u;              /* TVSTAT VBLANK=1 */
             /* VDP1 samples TVMR.VBE on the V-Blank-IN edge.  Software may
              * clear TVMR again immediately after V-Blank OUT, so checking the
@@ -2188,9 +2483,13 @@ uint64_t saturn_run_field(saturn *s)
             scu_raise(s, 0);                                /* V-Blank-IN      */
             scu_dma_trigger(s, 0);
             if (profiling()) {
-                uint64_t tc = __rdtsc();
+                uint64_t tc = saturn_rdtsc();
                 cdb_tick(s);
-                s->prof_other += __rdtsc() - tc;
+#ifdef __3DS__
+                g_saturn_3ds_prof_cdb += saturn_rdtsc() - tc;
+#else
+                s->prof_other += saturn_rdtsc() - tc;
+#endif
             } else {
                 cdb_tick(s);
             }
@@ -2363,6 +2662,14 @@ static void scu_dma_copy(saturn *s, uint32_t src, uint32_t dst,
     const uint32_t unit = (wr_step == 2u) ? 2u : 4u;
 
     s->dma_bus_depth++;
+    if (!fixed_src && !fixed_dst && bytes >= 16u) {
+        uint32_t bulk = bytes & ~(unit - 1u);
+        if (bulk >= 16u && dma_try_memcpy(s, src, dst, bulk, unit)) {
+            src += bulk;
+            dst += bulk;
+            bytes -= bulk;
+        }
+    }
     while (bytes >= unit) {
         if (unit == 2u) bus_w16(s, dst, bus_r16(s, src));
         else            bus_w32(s, dst, bus_r32(s, src));

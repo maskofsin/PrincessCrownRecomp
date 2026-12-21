@@ -59,7 +59,8 @@ static void resolve_rel(const char *base_file, const char *rel, char *out, size_
     const char *b = strrchr(base_file, '\\');
     const char *cut = a > b ? a : b;
     int absolute = rel[0] == '/' || rel[0] == '\\' ||
-                   (isalpha((unsigned char)rel[0]) && rel[1] == ':');
+                   (isalpha((unsigned char)rel[0]) && rel[1] == ':') ||
+                   strstr(rel, ":/") != NULL;
     if (absolute || !cut) { snprintf(out, n, "%s", rel); return; }
     {
         size_t d = (size_t)(cut - base_file) + 1;

@@ -123,8 +123,10 @@ static void respond(saturn *s, uint16_t c1, uint16_t c2, uint16_t c3, uint16_t c
 {
     if (cdlog())
         printf("[cd<] %04X %04X %04X %04X\n", c1, c2, c3, c4);
+#ifndef __3DS__
     /* [TEST] Force the PERI bit into every reply's status byte. */
     if (getenv("SATURN_ALLPERI")) c1 |= 0x2000;
+#endif
     s->cdb_reg[R_CR1] = c1;
     s->cdb_reg[R_CR2] = c2;
     s->cdb_reg[R_CR3] = c3;
@@ -153,8 +155,10 @@ static void respond_status(saturn *s)
 {
     cdblock *cd = &s->cd;
     uint8_t st = cd->status;
+#ifndef __3DS__
     /* [TEST] The IPL demands the PERI bit in the status byte. */
     if (getenv("SATURN_ALWAYSPERI")) st |= ST_PERIODIC;
+#endif
     /* Ymir ReportCDStatus: RR0 = status<<8 | flags<<4 | repeatCount.
      * cd->flag already carries the flags pre-shifted into bits 7-4; the
      * repeat count in bits 3-0 was simply missing. */
@@ -175,6 +179,7 @@ static void begin_transfer(saturn *s, const void *src, uint32_t bytes,
     cdblock *cd = &s->cd;
     if (bytes > (CD_PART_SECTORS * 2048u)) bytes = (CD_PART_SECTORS * 2048u);
     memcpy(cd->xfer, src, bytes);
+#ifndef __3DS__
     if (getenv("SATURN_XFER")) {
         const uint8_t *q = (const uint8_t *)src;
         printf("[xfer] %u bytes:", bytes);
@@ -184,6 +189,7 @@ static void begin_transfer(saturn *s, const void *src, uint32_t bytes,
             printf("%c", (q[k] >= 32 && q[k] < 127) ? q[k] : '.');
         printf("\n");
     }
+#endif
     if (s->nstaged < 12) {
         s->stagelog[s->nstaged].size = bytes;
         s->stagelog[s->nstaged].prev_size = cd->xfer_size;

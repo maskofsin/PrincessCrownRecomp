@@ -94,6 +94,7 @@ static void dsp_write_wram(saturn *s)
     if (a >= SOUND_RAM_SZ) return;
     s->sound_ram[a]      = (uint8_t)(s->dsp.write_value >> 8);
     s->sound_ram[a + 1u] = (uint8_t)s->dsp.write_value;
+    m68k_notify_ext(&s->sound_cpu);
 }
 
 void scsp_dsp_reset(saturn *s)

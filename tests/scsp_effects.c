@@ -11,6 +11,7 @@ static void check(const char *name, int got, int expected) {
 }
 /* Observe the line presented to the sound CPU without running instructions. */
 void m68k_set_irq(m68k *m, int level, int vector) { m->irq_level=level; m->irq_vector=vector; }
+void m68k_notify_ext(m68k *m) { (void)m; }
 static void reset(void) { memset(&s, 0, sizeof s); scsp_reset(&s); }
 static void interrupt_levels(void) {
     /* Pending/enabled sources stay independent; only their level selection

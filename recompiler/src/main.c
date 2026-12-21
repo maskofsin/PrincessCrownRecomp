@@ -11,6 +11,7 @@
  */
 #include "disc.h"
 #include "game_config.h"
+#include "sh2_aot_emit.h"
 #include "../../external/sh2-recomp-core/common/sh2_isa.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -229,6 +230,47 @@ static int cmd_modules(const char *toml)
     return missing ? 1 : 0;
 }
 
+static int cmd_emit(const char *toml, const char *out_dir_opt)
+{
+    game_config g;
+    disc d;
+    iso_fs fs;
+    char def_dir[512];
+    const char *out_dir = out_dir_opt;
+
+    if (gc_load(&g, toml) != 0) {
+        fprintf(stderr, "error: %s\n", g.err);
+        return 1;
+    }
+    if (!out_dir || !out_dir[0]) {
+        const char *slash = strrchr(toml, '/');
+        const char *bslash = strrchr(toml, '\\');
+        const char *cut = (slash > bslash) ? slash : bslash;
+        if (cut) {
+            size_t len = (size_t)(cut - toml);
+            if (len > sizeof(def_dir) - 8) len = sizeof(def_dir) - 8;
+            memcpy(def_dir, toml, len);
+            strcpy(def_dir + len, "/gen");
+        } else {
+            strcpy(def_dir, "gen");
+        }
+        out_dir = def_dir;
+    }
+    if (disc_open(&d, g.disc) != 0) {
+        fprintf(stderr, "error: %s\n", d.err);
+        return 1;
+    }
+    if (iso_read(&d, &fs) != 0) {
+        fprintf(stderr, "error: %s\n", d.err);
+        disc_close(&d);
+        return 1;
+    }
+    int rc = sh2_aot_emit_game(&g, &d, &fs, out_dir);
+    iso_free(&fs);
+    disc_close(&d);
+    return rc;
+}
+
 static void usage(void)
 {
     fprintf(stderr,
@@ -237,7 +279,8 @@ static void usage(void)
         "  saturnrecomp inspect <disc.cue|bin|iso>\n"
         "  saturnrecomp extract <disc> <\"/ISO/PATH\"> <outfile>\n"
         "  saturnrecomp disasm  <rawfile> <base-addr> [instr-count]\n"
-        "  saturnrecomp modules <games/<name>/game.toml>\n");
+        "  saturnrecomp modules <games/<name>/game.toml>\n"
+        "  saturnrecomp emit    <games/<name>/game.toml> [out_dir]\n");
 }
 
 int main(int argc, char **argv)
@@ -248,6 +291,7 @@ int main(int argc, char **argv)
     if (!strcmp(argv[1], "disasm")  && argc >= 4) return cmd_disasm(argv[2], argv[3],
                                                                     argc > 4 ? argv[4] : NULL);
     if (!strcmp(argv[1], "modules") && argc == 3) return cmd_modules(argv[2]);
+    if (!strcmp(argv[1], "emit")    && argc >= 3) return cmd_emit(argv[2], argc > 3 ? argv[3] : NULL);
     usage();
     return 2;
 }

@@ -1,9 +1,12 @@
 # Private firmware, media, and per-title declarations/data
 bios/
 discs/
+rom/
 games/*
 !games/_template/
 !games/_template/game.toml
+games/*/gen/
+games/*/gen_3ds/
 
 # Generated, captured, and local workspaces
 out/
@@ -13,6 +16,7 @@ CodexLite/
 CodexLite.Smoke/
 external/openai-codex/
 HANDOFF.md
+runner/settings.ini
 
 # Build/runtime output and guest persistence
 *.exe
@@ -20,6 +24,11 @@ HANDOFF.md
 *.o
 *.obj
 *.pdb
+*.d
+*.elf
+*.3dsx
+*.smdh
+*.cia
 *.bin
 *.cue
 *.iso
@@ -27,7 +36,9 @@ HANDOFF.md
 *.raw
 *.wav
 *.state
+*.sav
 *.dmp
+*.log
 *.png
 *.spv
 !assets/saturnrecomp-logo.png

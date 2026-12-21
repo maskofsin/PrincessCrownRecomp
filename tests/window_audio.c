@@ -75,6 +75,16 @@ int main(void)
     for (unsigned i = 0; i < 128; ++i) if (output[i]) silent = 0;
     check(silent && g_sys.snd_rp == 4, "unprimed callback emits silence while waiting for fresh audio");
 
+    prepare_audio(9000);
+    SDL_AtomicSet(&audio_fast_forward, 1);
+    memset(output, 0x55, sizeof output);
+    audio_cb(&g_sys, (Uint8 *)output, sizeof output);
+    silent = 1;
+    for (unsigned i = 0; i < 128; ++i) if (output[i]) silent = 0;
+    uint32_t remain = (g_sys.snd_wp + SATURN_AUDIO_RING_FRAMES - g_sys.snd_rp) % SATURN_AUDIO_RING_FRAMES;
+    check(silent && remain == snd_target(), "fast-forward silences playback and trims excess audio lead");
+    SDL_AtomicSet(&audio_fast_forward, 0);
+
     printf("window audio: %d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

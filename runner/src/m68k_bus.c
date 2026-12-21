@@ -7,19 +7,20 @@
  */
 #include "saturn.h"
 #include "m68k.h"
+#include <string.h>
 
-static saturn *sys_of(m68k *m) { return (saturn *)m->sys; }
+static inline saturn *sys_of(m68k *m) { return (saturn *)m->sys; }
 
 /* Sound RAM wraps within its 512KB: the 68000's address bus is 24 bits and
  * the driver relies on the mirror. */
-static uint32_t sram_off(uint32_t a) { return a & (SOUND_RAM_SZ - 1u); }
+static inline uint32_t sram_off(uint32_t a) { return a & (SOUND_RAM_SZ - 1u); }
 
 uint8_t m68k_r8(m68k *m, uint32_t a)
 {
     saturn *s = sys_of(m);
     a &= 0x00FFFFFFu;
-    if (!s) return 0;
-    if (a < 0x100000u) return s->sound_ram[sram_off(a)];
+    if (__builtin_expect(!s, 0)) return 0;
+    if (__builtin_expect(a < 0x100000u, 1)) return s->sound_ram[sram_off(a)];
     if (a < 0x101000u) {
         uint16_t w = scsp_read(s, (a - 0x100000u) & ~1u);
         return (uint8_t)((a & 1u) ? (w & 0xFFu) : (w >> 8));
@@ -31,10 +32,16 @@ uint16_t m68k_r16(m68k *m, uint32_t a)
 {
     saturn *s = sys_of(m);
     a &= 0x00FFFFFEu;
-    if (!s) return 0;
-    if (a < 0x100000u) {
+    if (__builtin_expect(!s, 0)) return 0;
+    if (__builtin_expect(a < 0x100000u, 1)) {
         uint32_t o = sram_off(a);
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        uint16_t v;
+        memcpy(&v, s->sound_ram + o, 2u);
+        return __builtin_bswap16(v);
+#else
         return (uint16_t)((s->sound_ram[o] << 8) | s->sound_ram[o + 1u]);
+#endif
     }
     if (a < 0x101000u) return scsp_read(s, a - 0x100000u);
     return 0;
@@ -42,6 +49,20 @@ uint16_t m68k_r16(m68k *m, uint32_t a)
 
 uint32_t m68k_r32(m68k *m, uint32_t a)
 {
+    saturn *s = sys_of(m);
+    a &= 0x00FFFFFEu;
+    if (__builtin_expect(!s, 0)) return 0;
+    if (__builtin_expect(a < 0x100000u, 1)) {
+        uint32_t o = sram_off(a);
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (__builtin_expect(o <= SOUND_RAM_SZ - 4u, 1)) {
+            uint32_t v;
+            memcpy(&v, s->sound_ram + o, 4u);
+            return __builtin_bswap32(v);
+        }
+#endif
+        return ((uint32_t)m68k_r16(m, a) << 16) | m68k_r16(m, a + 2u);
+    }
     return ((uint32_t)m68k_r16(m, a) << 16) | m68k_r16(m, a + 2u);
 }
 
@@ -49,8 +70,8 @@ void m68k_w8(m68k *m, uint32_t a, uint8_t v)
 {
     saturn *s = sys_of(m);
     a &= 0x00FFFFFFu;
-    if (!s) return;
-    if (a < 0x100000u) { s->sound_ram[sram_off(a)] = v; return; }
+    if (__builtin_expect(!s, 0)) return;
+    if (__builtin_expect(a < 0x100000u, 1)) { s->sound_ram[sram_off(a)] = v; return; }
     if (a < 0x101000u) {
         scsp_write8(s, a - 0x100000u, v);
     }
@@ -60,11 +81,16 @@ void m68k_w16(m68k *m, uint32_t a, uint16_t v)
 {
     saturn *s = sys_of(m);
     a &= 0x00FFFFFEu;
-    if (!s) return;
-    if (a < 0x100000u) {
+    if (__builtin_expect(!s, 0)) return;
+    if (__builtin_expect(a < 0x100000u, 1)) {
         uint32_t o = sram_off(a);
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        uint16_t be = __builtin_bswap16(v);
+        memcpy(s->sound_ram + o, &be, 2u);
+#else
         s->sound_ram[o]      = (uint8_t)(v >> 8);
         s->sound_ram[o + 1u] = (uint8_t)v;
+#endif
         return;
     }
     if (a < 0x101000u) scsp_write(s, a - 0x100000u, v);
@@ -72,6 +98,19 @@ void m68k_w16(m68k *m, uint32_t a, uint16_t v)
 
 void m68k_w32(m68k *m, uint32_t a, uint32_t v)
 {
+    saturn *s = sys_of(m);
+    a &= 0x00FFFFFEu;
+    if (__builtin_expect(!s, 0)) return;
+    if (__builtin_expect(a < 0x100000u, 1)) {
+        uint32_t o = sram_off(a);
+#if defined(__GNUC__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        if (__builtin_expect(o <= SOUND_RAM_SZ - 4u, 1)) {
+            uint32_t be = __builtin_bswap32(v);
+            memcpy(s->sound_ram + o, &be, 4u);
+            return;
+        }
+#endif
+    }
     m68k_w16(m, a,      (uint16_t)(v >> 16));
     m68k_w16(m, a + 2u, (uint16_t)v);
 }

@@ -118,6 +118,63 @@ bool line_hit(vec2 p, vec2 a, vec2 b)
     return dot(vec2(p) - q, vec2(p) - q) <= 0.36;
 }
 
+/* Expand a general (sheared, rotated, or trapezoidal) Saturn quad from its
+ * inclusive integer pixel centers (v + 0.5) outward by 0.5 pixels along each
+ * edge normal, clamped to its integer pixel-cell bounding box [min, max+1].
+ * Keeps sheared sprite pieces (e.g. Jestonai's hat/beard and speech-bubble
+ * tails) seamless against abutting axis-aligned sprites at all scales. */
+void expand_quad_half_pixel(vec2 va, vec2 vb, vec2 vc, vec2 vd,
+                            out vec2 ea, out vec2 eb, out vec2 ec, out vec2 ed)
+{
+    vec2 vs[4] = vec2[4](va + vec2(0.5), vb + vec2(0.5), vc + vec2(0.5), vd + vec2(0.5));
+    float area2 = cross2(vs[1] - vs[0], vs[2] - vs[0]) +
+                  cross2(vs[2] - vs[0], vs[3] - vs[0]);
+    if (abs(area2) < 0.0001) {
+        ea = vs[0]; eb = vs[1]; ec = vs[2]; ed = vs[3];
+        return;
+    }
+    float wsign = area2 >= 0.0 ? 1.0 : -1.0;
+    vec2 norms[4];
+    bool valid[4];
+    for (int i = 0; i < 4; ++i) {
+        vec2 e = vs[(i + 1) & 3] - vs[i];
+        float ln = length(e);
+        if (ln > 0.0001) {
+            norms[i] = vec2(wsign * e.y, -wsign * e.x) / ln;
+            valid[i] = true;
+        } else {
+            norms[i] = vec2(0.0);
+            valid[i] = false;
+        }
+    }
+    vec2 lo = min(min(va, vb), min(vc, vd));
+    vec2 hi = max(max(va, vb), max(vc, vd)) + vec2(1.0);
+    vec2 outv[4];
+    for (int i = 0; i < 4; ++i) {
+        int ip = (i + 3) & 3;
+        vec2 d = vec2(0.0);
+        if (valid[ip] && valid[i]) {
+            vec2 np = norms[ip], nn = norms[i];
+            float det = cross2(np, nn);
+            if (abs(det) > 0.2) {
+                d = 0.5 * vec2(nn.y - np.y, np.x - nn.x) / det;
+                float ml = length(d);
+                if (ml > 1.5) d *= 1.5 / ml;
+            } else {
+                vec2 avg = np + nn;
+                float al = length(avg);
+                d = al > 0.001 ? (0.5 * avg / al) : (0.5 * np);
+            }
+        } else if (valid[ip]) {
+            d = 0.5 * norms[ip];
+        } else if (valid[i]) {
+            d = 0.5 * norms[i];
+        }
+        outv[i] = clamp(vs[i] + d, lo, hi);
+    }
+    ea = outv[0]; eb = outv[1]; ec = outv[2]; ed = outv[3];
+}
+
 uint texture_nearest(uint chr, uint tw, uint th, uint colr, uint pmod,
                      uint flip, vec2 uv, out bool transparent)
 {
@@ -238,19 +295,22 @@ void main()
     if (up.x >= stride || up.y >= FB_H * scale) return;
     uvec2 logical = up / scale;
     ivec2 p = ivec2(logical);
-    vec2 samplep = vec2(up) / float(scale);
+    vec2 sub = (vec2(up - logical * scale) + 0.5) / float(scale);
+    vec2 samplec = vec2(p) + sub;
     uint pix = up.y * stride + up.x, logical_pix = logical.y * FB_W + logical.x;
-    uint c0 = fb.d[pix], c1 = fb.d[bank_pixels + pix];
-    uint m0 = meshfb.d[pix], m1 = meshfb.d[bank_pixels + pix];
     uint tile = (logical.y >> 4) * 32u + (logical.x >> 4);
     uint first = tiles.d[tile * 2u], count = tiles.d[tile * 2u + 1u];
+    if (count == 0u) return;
+
+    bool mesh_blend = regs.d[266] != 0u;
+    uint c0 = 0u, c1 = 0u, m0 = 0u, m1 = 0u;
+    bool loaded0 = false, loaded1 = false;
+    bool dirty0 = false, dirty1 = false;
 
     for (uint ti = 0u; ti < count; ++ti) {
         uint oi = refs.d[first + ti];
         uint z = oi * OP_WORDS;
         uint kind = ops.d[z + 0u], target = ops.d[z + 1u] & 1u;
-        uint dst = target == 0u ? c0 : c1;
-        uint mdst = target == 0u ? m0 : m1;
         bool hit = false;
         uint src = 0u, pmod = ops.d[z + 14u];
 
@@ -258,9 +318,23 @@ void main()
             int x0 = int(ops.d[z + 2u]), y0 = int(ops.d[z + 3u]);
             int x1 = int(ops.d[z + 4u]), y1 = int(ops.d[z + 5u]);
             if (p.x >= x0 && p.x < x1 && p.y >= y0 && p.y <= y1) {
-                dst = ops.d[z + 16u]; mdst = 0u; hit = true;
+                /* Full pixel overwrite: skip loading stale DRAM contents. */
+                uint fill = ops.d[z + 16u];
+                if (target == 0u) { c0 = fill; m0 = 0u; loaded0 = true; dirty0 = true; }
+                else              { c1 = fill; m1 = 0u; loaded1 = true; dirty1 = true; }
             }
-        } else if (kind == 4u) {
+            continue;
+        }
+
+        if (target == 0u) {
+            if (!loaded0) { c0 = fb.d[pix]; m0 = mesh_blend ? meshfb.d[pix] : 0u; loaded0 = true; }
+        } else {
+            if (!loaded1) { c1 = fb.d[bank_pixels + pix]; m1 = mesh_blend ? meshfb.d[bank_pixels + pix] : 0u; loaded1 = true; }
+        }
+        uint dst = target == 0u ? c0 : c1;
+        uint mdst = target == 0u ? m0 : m1;
+
+        if (kind == 4u) {
             /* Memory-mapped VDP1 framebuffer write made by an SH-2 or SCU
              * DMA. The operation carries the original big-endian bus value
              * and remains ordered against draws/erases in this same stream. */
@@ -281,6 +355,7 @@ void main()
                 }
                 mdst = 0u;
                 hit = true;
+                if (target == 0u) dirty0 = true; else dirty1 = true;
             }
         } else {
             uint flags = ops.d[z + 18u];
@@ -294,10 +369,10 @@ void main()
             for (uint pass = 0u; pass < passes; ++pass) {
                 uint line = select_field ? uint((flags & DRAW_DIL) != 0u) : pass;
                 ivec2 drawp = p;
-                vec2 drawsample = samplep;
+                vec2 drawsamplec = samplec;
                 if (interlaced) {
                     drawp.y = p.y * 2 + int(line);
-                    drawsample.y = samplep.y * 2.0 + float(line);
+                    drawsamplec.y = float(drawp.y) + sub.y;
                 }
                 hit = false;
                 int sysx = int(ops.d[z + 19u]), sysy = int(ops.d[z + 20u]);
@@ -308,30 +383,66 @@ void main()
                     if (outside != ((pmod & 0x200u) != 0u)) continue;
                 }
                 if (kind == 2u) {
-                    hit = line_hit(drawsample, vec2(ivec2(vertex_xy(z,2u))),
-                                           vec2(ivec2(vertex_xy(z,4u))));
+                    hit = line_hit(drawsamplec,
+                                   vec2(ivec2(vertex_xy(z,2u))) + vec2(0.5),
+                                   vec2(ivec2(vertex_xy(z,4u))) + vec2(0.5));
                     src = ops.d[z + 13u];
                 } else if (kind == 1u) {
-                    vec2 uv;
-                    hit = quad_uv(drawsample,
-                        vertex_xy(z,2u),
-                        vertex_xy(z,4u),
-                        vertex_xy(z,6u),
-                        vertex_xy(z,8u), uv);
-                    /* Only pixel-adjacent mesh seams receive conservative
-                     * coverage. Silhouettes and ordinary guest draws keep their
-                     * existing coverage. The pair was verified in both frames. */
-                    if(!hit && (ops.d[z+18u]&0x78000000u)!=0u) {
-                        for(uint edge=0u;edge<4u;edge++)if((ops.d[z+18u]&(1u<<(27u+edge)))!=0u) {
-                            vec2 a=vertex_xy(z,2u+edge*2u),b=vertex_xy(z,2u+((edge+1u)&3u)*2u);
-                            vec2 ab=b-a;float len=dot(ab,ab);
-                            if(len<0.00001)continue;
-                            float t=dot(drawsample-a,ab)/len;
-                            if(t<0.0||t>1.0)continue;
-                            vec2 q=a+ab*t,d=drawsample-q;
-                            if(dot(d,d)>0.25001)continue;
-                            hit=quad_uv(q,vertex_xy(z,2u),vertex_xy(z,4u),vertex_xy(z,6u),vertex_xy(z,8u),uv);
-                            if(hit)break;
+                    vec2 va = vertex_xy(z, 2u);
+                    vec2 vb = vertex_xy(z, 4u);
+                    vec2 vc = vertex_xy(z, 6u);
+                    vec2 vd = vertex_xy(z, 8u);
+                    vec2 uv = vec2(0.0);
+                    /* Saturn VDP1 vertices are inclusive pixel indices, so an
+                     * axis-aligned quad [x0..x1] x [y0..y1] covers continuous
+                     * pixel cells [x0, x1+1) x [y0, y1+1) with span (n+1).
+                     * Handling 0/180-deg and 90/270-deg rectangles in cell space
+                     * removes sub-pixel seams at InternalScale > 1 and matches
+                     * hardware's (n+1) texel denominator at 1x as well. */
+                    if (abs(va.y - vb.y) < 0.0001 && abs(vd.y - vc.y) < 0.0001 &&
+                        abs(va.x - vd.x) < 0.0001 && abs(vb.x - vc.x) < 0.0001) {
+                        float xlo = min(va.x, vb.x), xhi = max(va.x, vb.x) + 1.0;
+                        float ylo = min(va.y, vd.y), yhi = max(va.y, vd.y) + 1.0;
+                        if (drawsamplec.x >= xlo && drawsamplec.x < xhi &&
+                            drawsamplec.y >= ylo && drawsamplec.y < yhi) {
+                            hit = true;
+                            uv.x = vb.x >= va.x ? (drawsamplec.x - xlo) / (xhi - xlo)
+                                                : (xhi - drawsamplec.x) / (xhi - xlo);
+                            uv.y = vd.y >= va.y ? (drawsamplec.y - ylo) / (yhi - ylo)
+                                                : (yhi - drawsamplec.y) / (yhi - ylo);
+                        }
+                    } else if (abs(va.x - vb.x) < 0.0001 && abs(vd.x - vc.x) < 0.0001 &&
+                               abs(va.y - vd.y) < 0.0001 && abs(vb.y - vc.y) < 0.0001) {
+                        float xlo = min(va.x, vd.x), xhi = max(va.x, vd.x) + 1.0;
+                        float ylo = min(va.y, vb.y), yhi = max(va.y, vb.y) + 1.0;
+                        if (drawsamplec.x >= xlo && drawsamplec.x < xhi &&
+                            drawsamplec.y >= ylo && drawsamplec.y < yhi) {
+                            hit = true;
+                            uv.x = vb.y >= va.y ? (drawsamplec.y - ylo) / (yhi - ylo)
+                                                : (yhi - drawsamplec.y) / (yhi - ylo);
+                            uv.y = vd.x >= va.x ? (drawsamplec.x - xlo) / (xhi - xlo)
+                                                : (xhi - drawsamplec.x) / (xhi - xlo);
+                        }
+                    } else {
+                        vec2 ca, cb, cc, cd;
+                        expand_quad_half_pixel(va, vb, vc, vd, ca, cb, cc, cd);
+                        hit = quad_uv(drawsamplec, ca, cb, cc, cd, uv);
+                        /* Only pixel-adjacent mesh seams receive conservative
+                         * coverage. Silhouettes and ordinary guest draws keep their
+                         * existing coverage. The pair was verified in both frames. */
+                        if(!hit && (ops.d[z+18u]&0x78000000u)!=0u) {
+                            vec2 verts[4] = vec2[4](ca, cb, cc, cd);
+                            for(uint edge=0u;edge<4u;edge++)if((ops.d[z+18u]&(1u<<(27u+edge)))!=0u) {
+                                vec2 a=verts[edge],b=verts[(edge+1u)&3u];
+                                vec2 ab=b-a;float len=dot(ab,ab);
+                                if(len<0.00001)continue;
+                                float t=dot(drawsamplec-a,ab)/len;
+                                if(t<0.0||t>1.0)continue;
+                                vec2 q=a+ab*t,d=drawsamplec-q;
+                                if(dot(d,d)>0.25001)continue;
+                                hit=quad_uv(q,ca,cb,cc,cd,uv);
+                                if(hit)break;
+                            }
                         }
                     }
                     if (hit) {
@@ -351,15 +462,16 @@ void main()
                     src = colour_calc(src, dst, pmod, write_pixel);
                     if (write_pixel) {
                         bool mesh = (pmod & 0x100u) != 0u;
-                        bool mesh_blend = regs.d[266] != 0u;
                         if (mesh && mesh_blend) {
                             mdst = src;
+                            if (target == 0u) dirty0 = true; else dirty1 = true;
                         } else if (!mesh || ((drawp.x + drawp.y) & 1) == 0) {
                             /* Hardware mesh writes only one checkerboard phase.
                              * SATURN_MESHBLEND redirects full coverage to the
                              * auxiliary buffer for the optional smooth effect. */
                             dst = src;
                             mdst = 0u;
+                            if (target == 0u) dirty0 = true; else dirty1 = true;
                         }
                     }
                 }
@@ -369,6 +481,12 @@ void main()
         else              { c1 = dst; m1 = mdst; }
     }
 
-    fb.d[pix] = c0; fb.d[bank_pixels + pix] = c1;
-    meshfb.d[pix] = m0; meshfb.d[bank_pixels + pix] = m1;
+    if (dirty0) {
+        fb.d[pix] = c0;
+        if (mesh_blend) meshfb.d[pix] = m0;
+    }
+    if (dirty1) {
+        fb.d[bank_pixels + pix] = c1;
+        if (mesh_blend) meshfb.d[bank_pixels + pix] = m1;
+    }
 }

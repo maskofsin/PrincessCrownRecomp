@@ -30,6 +30,7 @@ struct game_overlay {
     game_overlay_draw_data draw;
     int open, tab, focus, focus_count, widget_id;
     int navigate, activate, adjust, tab_change;
+    int stick_x_dir, stick_y_dir;
     int width, height, resume_pending;
     float scale, input_x, input_y;
 };
@@ -172,6 +173,7 @@ static void clear_interaction(game_overlay *o) {
         window->edit.active=0;
     }
     o->navigate=o->activate=o->adjust=o->tab_change=0;
+    o->stick_x_dir=o->stick_y_dir=0;
 }
 void game_overlay_set_open(game_overlay *o,int open) {
     if(!o)return;
@@ -217,7 +219,15 @@ int game_overlay_event(game_overlay *o,const SDL_Event *e) {
         clear_interaction(o);return o->open;
     }
     if(e->type==SDL_KEYDOWN && !e->key.repeat && e->key.keysym.sym==SDLK_F1){game_overlay_toggle(o);return 1;}
-    if((e->type==SDL_KEYDOWN||e->type==SDL_KEYUP) && e->key.keysym.sym==SDLK_F2)return 0;
+    if(e->type==SDL_CONTROLLERBUTTONDOWN &&
+       (e->cbutton.button==SDL_CONTROLLER_BUTTON_TOUCHPAD ||
+        e->cbutton.button==SDL_CONTROLLER_BUTTON_GUIDE)){game_overlay_toggle(o);return 1;}
+    if((e->type==SDL_KEYDOWN||e->type==SDL_KEYUP) &&
+       (e->key.keysym.sym==SDLK_F2 || e->key.keysym.sym==SDLK_F4 ||
+        e->key.keysym.sym==SDLK_F5 || e->key.keysym.sym==SDLK_F6 ||
+        e->key.keysym.sym==SDLK_F7))return 0;
+    if((e->type==SDL_CONTROLLERBUTTONDOWN||e->type==SDL_CONTROLLERBUTTONUP) &&
+       e->cbutton.button==SDL_CONTROLLER_BUTTON_RIGHTSTICK)return 0;
     if(!o->open)return 0;
     struct nk_context *c=&o->context;
     switch(e->type){
@@ -258,9 +268,34 @@ int game_overlay_event(game_overlay *o,const SDL_Event *e) {
         nk_input_button(c,b,(int)(e->button.x*o->input_x),(int)(e->button.y*o->input_y),e->type==SDL_MOUSEBUTTONDOWN);return 1;
     }
     case SDL_MOUSEWHEEL:nk_input_scroll(c,nk_vec2((float)e->wheel.x,(float)e->wheel.y));return 1;
-    case SDL_CONTROLLERBUTTONDOWN:
-    case SDL_CONTROLLERBUTTONUP:
-    case SDL_CONTROLLERAXISMOTION:return 1;
+    case SDL_CONTROLLERBUTTONDOWN:{
+        switch(e->cbutton.button) {
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN: o->navigate++; break;
+        case SDL_CONTROLLER_BUTTON_DPAD_UP: o->navigate--; break;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: o->adjust--; break;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: o->adjust++; break;
+        case SDL_CONTROLLER_BUTTON_A: o->activate=1; break;
+        case SDL_CONTROLLER_BUTTON_B: game_overlay_set_open(o,0); o->resume_pending=1; break;
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER: o->tab_change--; break;
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: o->tab_change++; break;
+        default: break;
+        }
+        return 1;
+    }
+    case SDL_CONTROLLERBUTTONUP:return 1;
+    case SDL_CONTROLLERAXISMOTION:{
+        Sint16 val=e->caxis.value;
+        if(e->caxis.axis==SDL_CONTROLLER_AXIS_LEFTX) {
+            if(val>18000 && o->stick_x_dir!=1){o->adjust++;o->stick_x_dir=1;}
+            else if(val<-18000 && o->stick_x_dir!=-1){o->adjust--;o->stick_x_dir=-1;}
+            else if(val>-10000 && val<10000){o->stick_x_dir=0;}
+        } else if(e->caxis.axis==SDL_CONTROLLER_AXIS_LEFTY) {
+            if(val>18000 && o->stick_y_dir!=1){o->navigate++;o->stick_y_dir=1;}
+            else if(val<-18000 && o->stick_y_dir!=-1){o->navigate--;o->stick_y_dir=-1;}
+            else if(val>-10000 && val<10000){o->stick_y_dir=0;}
+        }
+        return 1;
+    }
     default:return 0;
     }
 }
@@ -333,6 +368,12 @@ static void mark_changes(game_overlay_actions *a,const saturn_runtime_settings *
     CHANGED(texture_filter,GAME_OVERLAY_TEXTURE_FILTER);CHANGED(antialiasing,GAME_OVERLAY_ANTIALIASING);
     CHANGED(model_smoothing,GAME_OVERLAY_MODEL_SMOOTHING);CHANGED(interpolation,GAME_OVERLAY_INTERPOLATION);
     CHANGED(target_hz,GAME_OVERLAY_TARGET_HZ);CHANGED(volume,GAME_OVERLAY_VOLUME);CHANGED(muted,GAME_OVERLAY_MUTED);
+    CHANGED(aspect_mode,GAME_OVERLAY_ASPECT_MODE);CHANGED(present_filter,GAME_OVERLAY_PRESENT_FILTER);
+    CHANGED(mesh_transparency,GAME_OVERLAY_MESH_TRANSPARENCY);CHANGED(pixel_upscaler,GAME_OVERLAY_PIXEL_UPSCALER);
+    CHANGED(crt_mode,GAME_OVERLAY_CRT_MODE);CHANGED(color_mode,GAME_OVERLAY_COLOR_MODE);
+    CHANGED(controller_layout,GAME_OVERLAY_CONTROLLER_LAYOUT);
+    CHANGED(gpu_preference,GAME_OVERLAY_GPU_PREFERENCE);
+    CHANGED(skip_bios,GAME_OVERLAY_SKIP_BIOS);
 #undef CHANGED
 }
 
@@ -370,7 +411,7 @@ const game_overlay_draw_data *game_overlay_build(game_overlay *o,const game_over
         nk_label(&o->context,"Game settings",NK_TEXT_LEFT);body_font(o);
         caption(o,v->game_title&&*v->game_title?v->game_title:"Settings apply to every game in your library.");
         nk_layout_row_dynamic(&o->context,36*o->scale,4);
-        const char *tabs[]={"Display","Graphics","Motion","Audio"};
+        const char *tabs[]={"Display","Graphics","Motion & Pad","Audio"};
         for(int i=0;i<4;i++) {
             struct nk_style_item normal=o->context.style.button.normal;
             if(i==o->tab)o->context.style.button.normal=nk_style_item_color(SELECTED);
@@ -379,7 +420,7 @@ const game_overlay_draw_data *game_overlay_build(game_overlay *o,const game_over
         }
         nk_layout_row_dynamic(&o->context,4*o->scale,1);nk_spacing(&o->context,1);
         nk_layout_row_dynamic(&o->context,320*o->scale,1);
-        if(nk_group_begin(&o->context,"Settings content",NK_WINDOW_NO_SCROLLBAR)) {
+        if(nk_group_begin(&o->context,"Settings content",o->tab!=3?0:NK_WINDOW_NO_SCROLLBAR)) {
             saturn_runtime_settings *s=&a->settings;unsigned caps=v->capabilities;
             char text[256];
             if(o->tab==0) {
@@ -399,11 +440,20 @@ const game_overlay_draw_data *game_overlay_build(game_overlay *o,const game_over
                 if(!found||!count){snprintf(labels[count],sizeof labels[count],"%d x %d",s->window_width,s->window_height);items[count]=labels[count];selected=count++;}
                 int next=choice(o,"Window resolution",items,count,selected,!s->fullscreen&&(caps&GAME_OVERLAY_WINDOW));
                 if(next!=selected)sscanf(items[next],"%d x %d",&s->window_width,&s->window_height);
-                caption(o,s->fullscreen?"Fullscreen uses your desktop resolution.":"The game keeps its original 4:3 display proportions.");
+                const char *aspects[]={"4:3 Authentic","Integer scale","Fill window"};
+                int aspect=s->aspect_mode;if(aspect<0||aspect>2)aspect=0;
+                s->aspect_mode=choice(o,"Aspect ratio",aspects,3,aspect,caps&GAME_OVERLAY_ASPECT_MODE);
+                const char *pfilters[]={"Nearest / crisp","Sharp bilinear","Bilinear"};
+                int pfilter=s->present_filter;if(pfilter<0||pfilter>2)pfilter=0;
+                s->present_filter=choice(o,"Scaling filter",pfilters,3,pfilter,caps&GAME_OVERLAY_PRESENT_FILTER);
+                const char *gpus[]={"Auto (Discrete first)","Integrated (Eco / Intel)","Discrete (Dedicated)"};
+                int gpu=s->gpu_preference;if(gpu<0||gpu>2)gpu=0;
+                s->gpu_preference=choice(o,"Graphics processor (GPU)",gpus,3,gpu,caps&GAME_OVERLAY_GPU_PREFERENCE);
+                if(v->renderer_name&&*v->renderer_name){snprintf(text,sizeof text,"Active GPU  %s  (restart to apply changes)",v->renderer_name);caption(o,text);}
                 snprintf(text,sizeof text,"Game output  %d x %d     Display  %d x %d",v->native_width,v->native_height,width,height);caption(o,text);
                 unavailable(o,caps,GAME_OVERLAY_FULLSCREEN);
             } else if(o->tab==1) {
-                section(o,"Graphics","Sharper rendering, with the original game intact.");
+                section(o,"Graphics","Sharper rendering, pixel-art filters, and CRT presets.");
                 const char *scales[]={"Native (1x)","2x","3x","4x"};
                 int scale=s->internal_scale;if(scale<1)scale=1;if(scale>4)scale=4;
                 s->internal_scale=choice(o,"Internal resolution",scales,4,scale-1,caps&GAME_OVERLAY_INTERNAL_SCALE)+1;
@@ -413,15 +463,52 @@ const game_overlay_draw_data *game_overlay_build(game_overlay *o,const game_over
                 const char *aa[]={"Off","FXAA"};
                 s->antialiasing=choice(o,"Anti-aliasing",aa,2,s->antialiasing!=0,caps&GAME_OVERLAY_ANTIALIASING);
                 s->model_smoothing=toggle(o,"Smooth model edges",s->model_smoothing,caps&GAME_OVERLAY_MODEL_SMOOTHING);
-                caption(o,"Supersampled polygon edges. Original models and textures are preserved.");
+                const char *mesh[]={"Original checkerboard","Smooth alpha (de-mesh)"};
+                s->mesh_transparency=choice(o,"Mesh transparency",mesh,2,s->mesh_transparency!=0,caps&GAME_OVERLAY_MESH_TRANSPARENCY);
+                const char *upscalers[]={"Off","xBR smooth pixel art"};
+                s->pixel_upscaler=choice(o,"Pixel-art upscaler",upscalers,2,s->pixel_upscaler!=0,caps&GAME_OVERLAY_PIXEL_UPSCALER);
+                const char *crts[]={"Off","Scanlines","CRT Trinitron + glow"};
+                int crt=s->crt_mode;if(crt<0||crt>2)crt=0;
+                s->crt_mode=choice(o,"CRT filter",crts,3,crt,caps&GAME_OVERLAY_CRT_MODE);
+                const char *colors[]={"Native RGB555","Vivid","Warm CRT"};
+                int col=s->color_mode;if(col<0||col>2)col=0;
+                s->color_mode=choice(o,"Color profile",colors,3,col,caps&GAME_OVERLAY_COLOR_MODE);
             } else if(o->tab==2) {
                 section(o,"Frame interpolation","Smoother motion between the game's original frames.");
                 s->interpolation=toggle(o,"Frame interpolation",s->interpolation,caps&GAME_OVERLAY_INTERPOLATION);
                 s->target_hz=number(o,"Target refresh rate",s->target_hz,60,240,1,caps&GAME_OVERLAY_TARGET_HZ);
-                caption(o,"60-240 Hz. F2 switches interpolation on or off at any time.");
+                caption(o,"60-240 Hz. F2 toggles interpolation; F4 toggles fast-forward.");
                 snprintf(text,sizeof text,"Game  %.1f FPS     Presentation  %.1f FPS",v->game_fps,v->present_fps);caption(o,text);
-                caption(o,"Original frames are kept when an in-between picture cannot be rebuilt reliably.");
                 unavailable(o,caps,GAME_OVERLAY_INTERPOLATION);
+                {
+                    int slot = (v->state_slot >= 1 && v->state_slot <= 5) ? v->state_slot : 1;
+                    char save_lbl[48], load_lbl[48], slot_lbl[48];
+                    snprintf(save_lbl, sizeof save_lbl, "Save Slot %d (F5)", slot);
+                    snprintf(load_lbl, sizeof load_lbl, "Load Slot %d (F7)", slot);
+                    snprintf(slot_lbl, sizeof slot_lbl, "Slot %d -> %d (F6)", slot, (slot % 5) + 1);
+                    section(o,"Save states","Instant full-machine snapshots saved beside bup.bin.");
+                    nk_layout_row_dynamic(&o->context,36*o->scale,3);
+                    if(button(o,save_lbl)){a->save_state=1;}
+                    if(button(o,load_lbl)){a->load_state=1;game_overlay_set_open(o,0);a->resume=1;}
+                    if(button(o,slot_lbl)){a->next_slot=1;}
+                }
+                {
+                    const char *pad_info = (v->controller_name && *v->controller_name)
+                        ? v->controller_name
+                        : "No controller detected - connect PS5 DualSense via USB or Bluetooth.";
+                    const char *layouts[]={
+                        "PS5 / Princess Crown (X=Atk/OK, O=Guard, Sq=Item)",
+                        "PS5 / Vanillaware (Sq=Atk/OK, X=Item, O=Guard)",
+                        "Saturn Classic (X=A, O=B, R1=C, Sq=X, Tri=Y, L1=Z)"
+                    };
+                    int clay=s->controller_layout;if(clay<0||clay>2)clay=0;
+                    section(o,"Controller (PS5 DualSense)",pad_info);
+                    s->controller_layout=choice(o,"Button layout",layouts,3,clay,caps&GAME_OVERLAY_CONTROLLER_LAYOUT);
+                    caption(o,"PS5: L1/R1 = Saturn L/R   L2/R2 = X/Z   Options = Start   Tri = Y");
+                    caption(o,"Shortcuts: Touchpad/PS = Menu   R3 = FF   Create+R1/L1 = Save/Load   Create+D-Pad = Slot");
+                }
+                section(o,"Startup","Skip the Saturn BIOS logo using a post-BIOS fast-boot cache (keeps bup.bin saves).");
+                s->skip_bios=toggle(o,"Skip BIOS boot",s->skip_bios,caps&GAME_OVERLAY_SKIP_BIOS);
             } else {
                 section(o,"Audio","Control playback volume without changing game audio timing.");
                 label_row(o,"Master volume");struct nk_rect rect;int focused=focus_begin(o,&rect);
@@ -451,14 +538,14 @@ const game_overlay_draw_data *game_overlay_build(game_overlay *o,const game_over
         if(button(o,"Reset this page")) {
             saturn_runtime_settings defaults;
             saturn_settings_defaults(&defaults);
-            if(o->tab==0){a->settings.window_width=defaults.window_width;a->settings.window_height=defaults.window_height;a->settings.fullscreen=defaults.fullscreen;}
-            if(o->tab==1){a->settings.internal_scale=defaults.internal_scale;a->settings.texture_filter=defaults.texture_filter;a->settings.antialiasing=defaults.antialiasing;a->settings.model_smoothing=defaults.model_smoothing;}
-            if(o->tab==2){a->settings.interpolation=defaults.interpolation;a->settings.target_hz=defaults.target_hz;}
+            if(o->tab==0){a->settings.window_width=defaults.window_width;a->settings.window_height=defaults.window_height;a->settings.fullscreen=defaults.fullscreen;a->settings.aspect_mode=defaults.aspect_mode;a->settings.present_filter=defaults.present_filter;a->settings.gpu_preference=defaults.gpu_preference;}
+            if(o->tab==1){a->settings.internal_scale=defaults.internal_scale;a->settings.texture_filter=defaults.texture_filter;a->settings.antialiasing=defaults.antialiasing;a->settings.model_smoothing=defaults.model_smoothing;a->settings.mesh_transparency=defaults.mesh_transparency;a->settings.pixel_upscaler=defaults.pixel_upscaler;a->settings.crt_mode=defaults.crt_mode;a->settings.color_mode=defaults.color_mode;}
+            if(o->tab==2){a->settings.interpolation=defaults.interpolation;a->settings.target_hz=defaults.target_hz;a->settings.controller_layout=defaults.controller_layout;a->settings.skip_bios=defaults.skip_bios;}
             if(o->tab==3){a->settings.volume=defaults.volume;a->settings.muted=defaults.muted;}
         }
         nk_style_set_font(&o->context,&o->caption->handle);
         nk_layout_row_dynamic(&o->context,20*o->scale,1);
-        nk_label_colored(&o->context,"F1 / Esc  Close     Tab  Move focus     Arrow keys  Adjust     PgUp / PgDn  Pages",NK_TEXT_LEFT,MUTED);
+        nk_label_colored(&o->context,"F1/Touchpad Close   D-Pad Move   L1/R1 Pages   X/Enter Select   O/Esc Back   F4/R3 FF",NK_TEXT_LEFT,MUTED);
         body_font(o);
     }
     nk_end(&o->context);
@@ -472,6 +559,12 @@ const game_overlay_draw_data *game_overlay_build(game_overlay *o,const game_over
     KEEP_UNAVAILABLE(texture_filter,GAME_OVERLAY_TEXTURE_FILTER);KEEP_UNAVAILABLE(antialiasing,GAME_OVERLAY_ANTIALIASING);
     KEEP_UNAVAILABLE(model_smoothing,GAME_OVERLAY_MODEL_SMOOTHING);KEEP_UNAVAILABLE(interpolation,GAME_OVERLAY_INTERPOLATION);
     KEEP_UNAVAILABLE(target_hz,GAME_OVERLAY_TARGET_HZ);KEEP_UNAVAILABLE(volume,GAME_OVERLAY_VOLUME);KEEP_UNAVAILABLE(muted,GAME_OVERLAY_MUTED);
+    KEEP_UNAVAILABLE(aspect_mode,GAME_OVERLAY_ASPECT_MODE);KEEP_UNAVAILABLE(present_filter,GAME_OVERLAY_PRESENT_FILTER);
+    KEEP_UNAVAILABLE(mesh_transparency,GAME_OVERLAY_MESH_TRANSPARENCY);KEEP_UNAVAILABLE(pixel_upscaler,GAME_OVERLAY_PIXEL_UPSCALER);
+    KEEP_UNAVAILABLE(crt_mode,GAME_OVERLAY_CRT_MODE);KEEP_UNAVAILABLE(color_mode,GAME_OVERLAY_COLOR_MODE);
+    KEEP_UNAVAILABLE(controller_layout,GAME_OVERLAY_CONTROLLER_LAYOUT);
+    KEEP_UNAVAILABLE(gpu_preference,GAME_OVERLAY_GPU_PREFERENCE);
+    KEEP_UNAVAILABLE(skip_bios,GAME_OVERLAY_SKIP_BIOS);
 #undef KEEP_UNAVAILABLE
     nk_buffer_clear(&o->converted);
     struct nk_buffer vertices,indices;

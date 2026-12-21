@@ -8,6 +8,7 @@
  * That trace is the work list for the runner.
  */
 #include "saturn.h"
+#include "sh2_aot.h"
 #include "disc.h"
 #include "game_config.h"
 #include "../../external/sh2-recomp-core/common/sh2_isa.h"
@@ -742,6 +743,7 @@ int main(int argc, char **argv)
                 }
             }
         }
+        if (sh2_aot_num_modules() > 0) sh2_aot_report(s, stdout);
         if (getenv("SATURN_PROF")) {
             printf("fastpath %llu  slowpath %llu (%.1f%% fast)\n",
                    (unsigned long long)s->fastpath_hits,

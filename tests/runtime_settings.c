@@ -42,11 +42,12 @@ int main(void) {
     t.interpolation=1;CHECK(saturn_settings_save(&t,path));
     CHECK(saturn_settings_load(&s,path)&&s.interpolation&&s.target_hz==165);
 
-    fixture(path,"\xef\xbb\xbf[video]\nTargetHz=239\nInterpolation=120\nWindowWidth=100000\nWindowHeight=-1\nInternalScale=50\nFullscreen=-3\nTextureFilter=-1\nAntialiasing=2\nModelSmoothing=9\n[AuDio]\nVolume=200\nMuted=3\n");
+    fixture(path,"\xef\xbb\xbf[video]\nTargetHz=239\nInterpolation=120\nWindowWidth=100000\nWindowHeight=-1\nInternalScale=50\nFullscreen=-3\nTextureFilter=-1\nAntialiasing=2\nModelSmoothing=9\nAspectMode=9\nPresentFilter=7\nMeshTransparency=5\nPixelUpscaler=4\nCrtMode=9\nColorMode=8\nGpuPreference=9\n[AuDio]\nVolume=200\nMuted=3\n[InPuT]\nControllerLayout=9\n[SyStEm]\nSkipBios=0\n");
     CHECK(saturn_settings_load(&s,path));
     CHECK(s.target_hz==239&&s.interpolation&&s.window_width==7680&&s.window_height==480);
     CHECK(s.internal_scale==4&&s.fullscreen==1&&s.texture_filter==0&&s.antialiasing==1&&s.model_smoothing==1);
-    CHECK(s.volume==100&&s.muted==1);
+    CHECK(s.aspect_mode==2&&s.present_filter==2&&s.mesh_transparency==1&&s.pixel_upscaler==1&&s.crt_mode==2&&s.color_mode==2);
+    CHECK(s.volume==100&&s.muted==1&&s.controller_layout==2&&s.gpu_preference==2&&s.skip_bios==0);
     CHECK(saturn_settings_save(&s,path)&&saturn_settings_load(&t,path)&&!memcmp(&s,&t,sizeof s));
 
     fixture(path,"[Video]\nTargetHz=500000000000000000000000000000\nInterpolation=garbage\nWindowWidth=123pixels\nWindowHeight=\nInternalScale=3 ; comment\n[Audio]\nVolume=19 # comment\n");
@@ -58,9 +59,9 @@ int main(void) {
         CHECK(saturn_settings_save(&s,path)&&saturn_settings_load(&t,path));
         CHECK(t.target_hz==hz&&t.interpolation);
     }
-    s.window_width=1;s.window_height=99999;s.internal_scale=0;s.target_hz=0;s.volume=-50;
+    s.window_width=1;s.window_height=99999;s.internal_scale=0;s.target_hz=0;s.volume=-50;s.controller_layout=-4;s.gpu_preference=-2;s.skip_bios=5;
     CHECK(saturn_settings_save(&s,path)&&saturn_settings_load(&t,path));
-    CHECK(t.window_width==640&&t.window_height==4320&&t.internal_scale==1&&t.target_hz==60&&t.volume==0);
+    CHECK(t.window_width==640&&t.window_height==4320&&t.internal_scale==1&&t.target_hz==60&&t.volume==0&&t.controller_layout==0&&t.gpu_preference==0&&t.skip_bios==1);
     CHECK(!saturn_settings_save(&s,"out/no-such-runtime-settings-directory/settings.ini"));
     CHECK(!saturn_settings_load(NULL,path)&&!saturn_settings_save(NULL,path));
     CHECK(remove(path)==0);

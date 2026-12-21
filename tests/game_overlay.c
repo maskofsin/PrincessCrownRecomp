@@ -32,6 +32,33 @@ static int key(SDL_Keycode code, SDL_Keymod modifier)
     return consumed;
 }
 
+static int pad_button(Uint8 button)
+{
+    SDL_Event event;
+    memset(&event, 0, sizeof event);
+    event.type = SDL_CONTROLLERBUTTONDOWN;
+    event.cbutton.button = button;
+    game_overlay_input_begin(overlay);
+    int consumed = game_overlay_event(overlay, &event);
+    game_overlay_input_end(overlay);
+    frame();
+    return consumed;
+}
+
+static int pad_axis(Uint8 axis, Sint16 value)
+{
+    SDL_Event event;
+    memset(&event, 0, sizeof event);
+    event.type = SDL_CONTROLLERAXISMOTION;
+    event.caxis.axis = axis;
+    event.caxis.value = value;
+    game_overlay_input_begin(overlay);
+    int consumed = game_overlay_event(overlay, &event);
+    game_overlay_input_end(overlay);
+    frame();
+    return consumed;
+}
+
 static unsigned click(int x, int y)
 {
     unsigned changed = 0;
@@ -138,9 +165,11 @@ int main(void)
     overlay = game_overlay_create(window, error, sizeof error);
     if (!overlay) fprintf(stderr, "%s\n", error);
     assert(overlay);
-    view.settings = (saturn_runtime_settings){1280,800,0,1,0,0,0,0,120,100,0};
+    view.settings = (saturn_runtime_settings){1280,800,0,1,0,0,0,0,120,100,0,0,0,0,0,0,0,0,0,1};
     view.capabilities = GAME_OVERLAY_ALL_SETTINGS;
     view.native_width = 320; view.native_height = 224;
+    view.renderer_name = "Intel(R) Graphics";
+    view.controller_name = "DualSense Wireless Controller (PS5 DualSense)";
     int width = 0, height = 0;
     assert(game_overlay_font_atlas(overlay, &width, &height));
     assert(width > 0 && height > 0);
@@ -153,10 +182,27 @@ int main(void)
     for (unsigned i = 0; i < draw->command_count; ++i)
         assert((uint64_t)draw->commands[i].first_index + draw->commands[i].element_count <= draw->index_bytes / 2);
     assert(!key(SDLK_F2, KMOD_NONE));
+    assert(!key(SDLK_F4, KMOD_NONE));
+    assert(!key(SDLK_F5, KMOD_NONE));
+    assert(!key(SDLK_F6, KMOD_NONE));
+    assert(!key(SDLK_F7, KMOD_NONE));
     assert(game_overlay_is_open(overlay));
     for (int i = 0; i < 4; ++i) key(SDLK_TAB, KMOD_NONE);
     assert(key(SDLK_RIGHT, KMOD_NONE));
     assert(actions.changed == GAME_OVERLAY_FULLSCREEN && actions.settings.fullscreen == 1);
+    view.settings = actions.settings;
+    key(SDLK_TAB, KMOD_NONE); /* Window resolution (disabled in fullscreen) */
+    key(SDLK_TAB, KMOD_NONE); /* Aspect ratio */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_ASPECT_MODE && actions.settings.aspect_mode == 1);
+    view.settings = actions.settings;
+    key(SDLK_TAB, KMOD_NONE); /* Scaling filter */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_PRESENT_FILTER && actions.settings.present_filter == 1);
+    view.settings = actions.settings;
+    key(SDLK_TAB, KMOD_NONE); /* Graphics processor (GPU) */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_GPU_PREFERENCE && actions.settings.gpu_preference == 1);
     view.settings = actions.settings;
 
     key(SDLK_PAGEDOWN, KMOD_NONE); /* Graphics. Four tabs precede page controls. */
@@ -168,6 +214,25 @@ int main(void)
     key(SDLK_RIGHT, KMOD_NONE);
     assert(!actions.changed && actions.settings.internal_scale == 2);
     view.capabilities = GAME_OVERLAY_ALL_SETTINGS;
+    key(SDLK_TAB, KMOD_NONE); /* Texture filtering */
+    key(SDLK_TAB, KMOD_NONE); /* Anti-aliasing */
+    key(SDLK_TAB, KMOD_NONE); /* Smooth model edges */
+    key(SDLK_TAB, KMOD_NONE); /* Mesh transparency */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_MESH_TRANSPARENCY && actions.settings.mesh_transparency == 1);
+    view.settings = actions.settings;
+    key(SDLK_TAB, KMOD_NONE); /* Pixel-art upscaler */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_PIXEL_UPSCALER && actions.settings.pixel_upscaler == 1);
+    view.settings = actions.settings;
+    key(SDLK_TAB, KMOD_NONE); /* CRT filter */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_CRT_MODE && actions.settings.crt_mode == 1);
+    view.settings = actions.settings;
+    key(SDLK_TAB, KMOD_NONE); /* Color profile */
+    key(SDLK_RIGHT, KMOD_NONE);
+    assert(actions.changed == GAME_OVERLAY_COLOR_MODE && actions.settings.color_mode == 1);
+    view.settings = actions.settings;
 
     key(SDLK_PAGEDOWN, KMOD_NONE); /* Motion. */
     for (int i = 0; i < 4; ++i) key(SDLK_TAB, KMOD_NONE);
@@ -219,6 +284,31 @@ int main(void)
     foreign_window_input();
     view.capabilities = GAME_OVERLAY_ALL_SETTINGS;
     lost_mouse_release();
+
+    /* PS5 controller overlay toggle, tab switch (L1/R1), layout change, and Circle close. */
+    assert(pad_button(SDL_CONTROLLER_BUTTON_B)); /* Circle closes overlay */
+    assert(actions.resume && !game_overlay_is_open(overlay));
+    assert(pad_button(SDL_CONTROLLER_BUTTON_TOUCHPAD)); /* Touchpad reopens on Audio tab */
+    assert(game_overlay_is_open(overlay));
+    assert(!pad_button(SDL_CONTROLLER_BUTTON_RIGHTSTICK)); /* R3 passes through like F4 */
+    assert(pad_button(SDL_CONTROLLER_BUTTON_LEFTSHOULDER)); /* L1 -> Motion & Pad tab (tab 2) */
+    for (int i = 0; i < 9; ++i) assert(pad_button(SDL_CONTROLLER_BUTTON_DPAD_DOWN));
+    assert(pad_button(SDL_CONTROLLER_BUTTON_DPAD_RIGHT)); /* Button layout 0 -> 1 */
+    assert(actions.changed == GAME_OVERLAY_CONTROLLER_LAYOUT && actions.settings.controller_layout == 1);
+    view.settings = actions.settings;
+    assert(pad_axis(SDL_CONTROLLER_AXIS_LEFTX, 26000)); /* Left stick right -> layout 2 */
+    assert(actions.changed == GAME_OVERLAY_CONTROLLER_LAYOUT && actions.settings.controller_layout == 2);
+    view.settings = actions.settings;
+    assert(pad_axis(SDL_CONTROLLER_AXIS_LEFTX, 26000)); /* Held stick does not repeat */
+    assert(!actions.changed && actions.settings.controller_layout == 2);
+    assert(pad_axis(SDL_CONTROLLER_AXIS_LEFTX, 0));     /* Re-center */
+    assert(pad_button(SDL_CONTROLLER_BUTTON_DPAD_DOWN)); /* Skip BIOS boot toggle */
+    assert(pad_button(SDL_CONTROLLER_BUTTON_A));
+    assert(actions.changed == GAME_OVERLAY_SKIP_BIOS && actions.settings.skip_bios == 0);
+    view.settings = actions.settings;
+    assert(pad_button(SDL_CONTROLLER_BUTTON_TOUCHPAD)); /* Touchpad closes */
+    assert(!game_overlay_is_open(overlay));
+
     game_overlay_destroy(overlay);
     SDL_DestroyWindow(window);
     SDL_Quit();

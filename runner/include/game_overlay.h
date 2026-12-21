@@ -20,7 +20,16 @@ enum game_overlay_setting {
     GAME_OVERLAY_TARGET_HZ = 1u << 7,
     GAME_OVERLAY_VOLUME = 1u << 8,
     GAME_OVERLAY_MUTED = 1u << 9,
-    GAME_OVERLAY_ALL_SETTINGS = (1u << 10) - 1u
+    GAME_OVERLAY_ASPECT_MODE = 1u << 10,
+    GAME_OVERLAY_PRESENT_FILTER = 1u << 11,
+    GAME_OVERLAY_MESH_TRANSPARENCY = 1u << 12,
+    GAME_OVERLAY_PIXEL_UPSCALER = 1u << 13,
+    GAME_OVERLAY_CRT_MODE = 1u << 14,
+    GAME_OVERLAY_COLOR_MODE = 1u << 15,
+    GAME_OVERLAY_CONTROLLER_LAYOUT = 1u << 16,
+    GAME_OVERLAY_GPU_PREFERENCE = 1u << 17,
+    GAME_OVERLAY_SKIP_BIOS = 1u << 18,
+    GAME_OVERLAY_ALL_SETTINGS = (1u << 19) - 1u
 };
 
 typedef struct game_overlay_resolution { int width, height; } game_overlay_resolution;
@@ -36,12 +45,15 @@ typedef struct game_overlay_view {
     unsigned interpolation_matches, interpolation_span;
     const char *game_title;
     const char *renderer_name;
+    const char *controller_name;
+    int state_slot;
 } game_overlay_view;
 
 typedef struct game_overlay_actions {
     unsigned changed;
     saturn_runtime_settings settings;
     int resume, diagnostics, quit;
+    int save_state, load_state, next_slot;
 } game_overlay_actions;
 
 typedef struct game_overlay_vertex { float position[2], uv[2]; uint8_t color[4]; } game_overlay_vertex;
